@@ -1,0 +1,454 @@
+// gpu_vm.gpu — Chrono Tier 2 Single-Launch Persistent GPU Mega-Kernel Bytecode Engine
+// License: MITNC-1.0 (Chrono — https://github.com/phystools/Chrono)
+//
+// Single-source portable NVIDIA CUDA (sm_75..sm_120) + AMD ROCm HIP (gfx1032..gfx942).
+// Exact 1:1 ABI mirror in `metal/gpu_vm.metal` (Apple Silicon Metal 3/4, ABI spec "PPUP").
+//
+// Architecture:
+//   - Row-local persistent fused pipeline execution (100% deadlock-free on Windows WDDM,
+//     Linux CUDA/ROCm, and Apple Metal — ZERO cross-block spinlocks!).
+//   - Grid: (min(M, 64), 1, 1), Block: (256, 1, 1): each threadblock owns disjoint rows
+//     r = blockIdx.x, blockIdx.x + gridDim.x, ... < M and executes the entire bytecode
+//     sequence 0..num_ops-1 on each owned row consecutively for L1/L2 cache residency.
+//   - Compact L2-resident bytecode: 16 uint32_t words (64 B) per op:
+//     [opcode, flags, M, D, off_a, off_b, off_c, off_out, off_aux,
+//      param0_u32, param1_u32, param2_u32, r0, r1, r2, r3]
+//   - Ultra-tight footprint: 96 B static SMEM (s_red[8] + s_op[16]), 0 B register spills.
+
+#include "gpu_compat.h"
+
+namespace {
+
+constexpr uint32_t CVM_OP_HALT         = 0u;
+constexpr uint32_t CVM_OP_RESIDUAL_ADD = 1u;
+constexpr uint32_t CVM_OP_RMSNORM      = 2u;
+constexpr uint32_t CVM_OP_LAYERNORM    = 3u;
+constexpr uint32_t CVM_OP_BIAS_ACT     = 4u;
+constexpr uint32_t CVM_OP_FWHT64       = 5u;
+constexpr uint32_t CVM_OP_SCALE_ORIENT = 6u;
+constexpr uint32_t CVM_OP_AXPBY        = 7u;
+constexpr uint32_t CVM_OP_VEC_FMA      = 8u;
+
+constexpr uint32_t CVM_NULL_OFF        = 0xFFFFFFFFu;
+
+GPU_DEVICE float cvm_subwarp32_sum(float v) {
+    v += GPU_SHFL_XOR(v, 16);
+    v += GPU_SHFL_XOR(v, 8);
+    v += GPU_SHFL_XOR(v, 4);
+    v += GPU_SHFL_XOR(v, 2);
+    v += GPU_SHFL_XOR(v, 1);
+    return v;
+}
+
+GPU_DEVICE float cvm_block_reduce_sum_256(float v, float* s_red) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32 = tid >> 5;
+    v = cvm_subwarp32_sum(v);
+    if (lane32 == 0u) s_red[wid32] = v;
+    GPU_LDS_BARRIER();
+    float tot = 0.0f;
+    if (wid32 == 0u) {
+        tot = (lane32 < 8u) ? s_red[lane32] : 0.0f;
+        tot += GPU_SHFL_XOR(tot, 4);
+        tot += GPU_SHFL_XOR(tot, 2);
+        tot += GPU_SHFL_XOR(tot, 1);
+        if (lane32 == 0u) s_red[0] = tot;
+    }
+    GPU_LDS_BARRIER();
+    return s_red[0];
+}
+
+GPU_DEVICE float cvm_apply_act(float x, uint32_t mode) {
+    if (mode == 0u) return gpu_gelu_tanh_f32(x);
+    if (mode == 1u) return gpu_silu_f32(x);
+    if (mode == 2u) return gpu_safe_softplus_f32(x);
+    if (mode == 3u) return GPU_FMAXF(x, 0.0f);
+    return (x > 0.0f) ? x : (GPU_EXPF(x) - 1.0f);
+}
+
+GPU_DEVICE void cvm_dev_fence_block() {
+#if GPU_BACKEND_HIP
+    __threadfence_block();
+    GPU_SYNCTHREADS();
+#else
+    GPU_SYNCTHREADS();
+#endif
+}
+
+GPU_DEVICE const float* cvm_ptr_r(const uint8_t* base, uint32_t off) {
+    return reinterpret_cast<const float*>(base + static_cast<uint64_t>(off));
+}
+
+GPU_DEVICE float* cvm_ptr_w(uint8_t* base, uint32_t off) {
+    return reinterpret_cast<float*>(base + static_cast<uint64_t>(off));
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// ChronoVM Single-Launch Persistent Bytecode Mega-Kernel (ABI spec: "PPUP")
+//   Grid: (min(M, 64), 1, 1), Block: (256, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_vm_execute_f32(
+    uint8_t*        GPU_RESTRICT arena_base,
+    const uint32_t* GPU_RESTRICT ops_words,
+    uint32_t                     num_ops,
+    uint32_t*       GPU_RESTRICT sync_scratch)
+{
+    if (!arena_base || !ops_words || num_ops == 0u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32 = tid >> 5;
+
+    GPU_SHARED float    s_red[8];
+    GPU_SHARED uint32_t s_op[16];
+
+    // Uniform pre-scan: find active instruction count (up to OP_HALT) and max row count M.
+    uint32_t eff_ops = 0u;
+    uint32_t max_M = 0u;
+    for (uint32_t pc = 0u; pc < num_ops; ++pc) {
+        const uint32_t op = ops_words[pc * 16u];
+        if (op == CVM_OP_HALT) break;
+        const uint32_t om = ops_words[pc * 16u + 2u];
+        if (om > max_M) max_M = om;
+        eff_ops = pc + 1u;
+    }
+    if (eff_ops == 0u || max_M == 0u) {
+        if (sync_scratch && blockIdx.x == 0u && tid == 0u) sync_scratch[0] = 0u;
+        return;
+    }
+
+    // Outer persistent row loop: each threadblock owns disjoint rows and executes the
+    // entire op sequence on each row while it stays hot in L1/L2 cache.
+    for (uint32_t row = blockIdx.x; row < max_M; row += gridDim.x) {
+        for (uint32_t pc = 0u; pc < eff_ops; ++pc) {
+            if (tid < 16u) {
+                s_op[tid] = ops_words[pc * 16u + tid];
+            }
+            GPU_LDS_BARRIER();
+
+            const uint32_t opcode  = s_op[0];
+            if (opcode == CVM_OP_HALT) break;
+
+            const uint32_t flags   = s_op[1];
+            const uint32_t op_M    = s_op[2];
+            const uint32_t op_D    = s_op[3];
+            const uint32_t off_a   = s_op[4];
+            const uint32_t off_b   = s_op[5];
+            const uint32_t off_c   = s_op[6];
+            const uint32_t off_out = s_op[7];
+            const uint32_t off_aux = s_op[8];
+            const uint32_t param0  = s_op[9];
+            const uint32_t param1  = s_op[10];
+
+            if (row < op_M && op_D > 0u) {
+                const uint64_t row_off = static_cast<uint64_t>(row) * static_cast<uint64_t>(op_D);
+
+                switch (opcode) {
+                    case CVM_OP_RESIDUAL_ADD: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const bool has_b = (off_b != CVM_NULL_OFF);
+                            const bool b_1d  = (flags & 1u) != 0u;
+                            const float* pb = has_b
+                                ? (cvm_ptr_r(arena_base, off_b) + (b_1d ? 0ull : row_off))
+                                : nullptr;
+                            for (uint32_t col = tid; col < op_D; col += 256u) {
+                                pout[col] = pa[col] + (has_b ? pb[col] : 0.0f);
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_RMSNORM: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            const bool has_w = (off_b != CVM_NULL_OFF);
+                            const float* pw = has_w ? cvm_ptr_r(arena_base, off_b) : nullptr;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const float eps = GPU_BITCAST_F32(param0);
+
+                            if (op_D <= 1024u) {
+                                float reg[4];
+                                float sq_sum = 0.0f;
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float h = pa[col];
+                                        reg[k] = h;
+                                        sq_sum = GPU_FMAF(h, h, sq_sum);
+                                    }
+                                }
+                                float total_sq = cvm_block_reduce_sum_256(sq_sum, s_red);
+                                float inv_rms = GPU_RSQRTF(total_sq / static_cast<float>(op_D) + eps);
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float w = has_w ? pw[col] : 1.0f;
+                                        pout[col] = reg[k] * inv_rms * w;
+                                    }
+                                }
+                            } else {
+                                ChronoKahanAcc acc;
+                                acc.init();
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    float h = pa[col];
+                                    acc.add(h * h);
+                                }
+                                float total_sq = cvm_block_reduce_sum_256(acc.result(), s_red);
+                                float inv_rms = GPU_RSQRTF(total_sq / static_cast<float>(op_D) + eps);
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    float w = has_w ? pw[col] : 1.0f;
+                                    pout[col] = pa[col] * inv_rms * w;
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_LAYERNORM: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            const bool has_g = (off_b != CVM_NULL_OFF);
+                            const bool has_b = (off_c != CVM_NULL_OFF);
+                            const float* pg = has_g ? cvm_ptr_r(arena_base, off_b) : nullptr;
+                            const float* pb = has_b ? cvm_ptr_r(arena_base, off_c) : nullptr;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const float eps = GPU_BITCAST_F32(param0);
+                            const float inv_d = 1.0f / static_cast<float>(op_D);
+
+                            if (op_D <= 1024u) {
+                                float reg[4];
+                                float s1 = 0.0f;
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float h = pa[col];
+                                        reg[k] = h;
+                                        s1 += h;
+                                    }
+                                }
+                                float mean = cvm_block_reduce_sum_256(s1, s_red) * inv_d;
+                                float s2 = 0.0f;
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float d = reg[k] - mean;
+                                        reg[k] = d;
+                                        s2 = GPU_FMAF(d, d, s2);
+                                    }
+                                }
+                                float inv_std = GPU_RSQRTF(cvm_block_reduce_sum_256(s2, s_red) * inv_d + eps);
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float g = has_g ? pg[col] : 1.0f;
+                                        float b = has_b ? pb[col] : 0.0f;
+                                        pout[col] = GPU_FMAF(reg[k] * inv_std, g, b);
+                                    }
+                                }
+                            } else {
+                                ChronoKahanAcc acc1;
+                                acc1.init();
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    acc1.add(pa[col]);
+                                }
+                                float mean = cvm_block_reduce_sum_256(acc1.result(), s_red) * inv_d;
+
+                                ChronoKahanAcc acc2;
+                                acc2.init();
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    float d = pa[col] - mean;
+                                    acc2.add(d * d);
+                                }
+                                float inv_std = GPU_RSQRTF(cvm_block_reduce_sum_256(acc2.result(), s_red) * inv_d + eps);
+
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    float g = has_g ? pg[col] : 1.0f;
+                                    float b = has_b ? pb[col] : 0.0f;
+                                    pout[col] = GPU_FMAF((pa[col] - mean) * inv_std, g, b);
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_BIAS_ACT: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            const bool has_b = (off_b != CVM_NULL_OFF);
+                            const float* pb = has_b ? cvm_ptr_r(arena_base, off_b) : nullptr;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            for (uint32_t col = tid; col < op_D; col += 256u) {
+                                float v = pa[col] + (has_b ? pb[col] : 0.0f);
+                                pout[col] = cvm_apply_act(v, param0);
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_FWHT64: {
+                        // Cross-lane column mapping: fence prior row writes before reading,
+                        // and fence FWHT64 outputs before downstream tid-striped ops read them.
+                        cvm_dev_fence_block();
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const uint32_t n_chunks = op_D >> 6;
+                            const bool norm = (flags & 1u) != 0u;
+                            for (uint32_t ch = wid32; ch < n_chunks; ch += 8u) {
+                                const uint32_t cbase = (ch << 6) + (lane32 << 1);
+                                float va = pa[cbase];
+                                float vb = pa[cbase + 1u];
+                                // Stage 0 (distance 1): pure register butterfly
+                                {
+                                    float u = va + vb;
+                                    float v = va - vb;
+                                    va = u;
+                                    vb = v;
+                                }
+                                // Stages 1..5 (distances 2, 4, 8, 16, 32): 5 warp shuffles
+                                #pragma unroll
+                                for (uint32_t mask = 1u; mask <= 16u; mask <<= 1u) {
+                                    float xa = GPU_SHFL_XOR(va, mask);
+                                    float xb = GPU_SHFL_XOR(vb, mask);
+                                    float sgn = (lane32 & mask) ? -1.0f : 1.0f;
+                                    va = GPU_FMAF(sgn, va, xa);
+                                    vb = GPU_FMAF(sgn, vb, xb);
+                                }
+                                if (norm) {
+                                    va *= 0.125f;
+                                    vb *= 0.125f;
+                                }
+                                pout[cbase] = va;
+                                pout[cbase + 1u] = vb;
+                            }
+                        }
+                        cvm_dev_fence_block();
+                        break;
+                    }
+
+                    case CVM_OP_SCALE_ORIENT: {
+                        if (off_a != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            const bool has_out = (off_out != CVM_NULL_OFF);
+                            const bool has_aux = (off_aux != CVM_NULL_OFF);
+                            float* pout = has_out ? (cvm_ptr_w(arena_base, off_out) + row_off) : nullptr;
+                            float* paux = has_aux ? cvm_ptr_w(arena_base, off_aux) : nullptr;
+                            const float eps = GPU_BITCAST_F32(param0);
+                            const float inv_d = 1.0f / static_cast<float>(op_D);
+
+                            if (op_D <= 1024u) {
+                                float reg[4];
+                                float s_abs = 0.0f;
+                                float s_raw = 0.0f;
+                                #pragma unroll
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    uint32_t col = tid + k * 256u;
+                                    if (col < op_D) {
+                                        float v = pa[col];
+                                        reg[k] = v;
+                                        s_abs += GPU_FABSF(v);
+                                        s_raw += v;
+                                    }
+                                }
+                                float mean_abs = cvm_block_reduce_sum_256(s_abs, s_red) * inv_d;
+                                float sum_raw  = cvm_block_reduce_sum_256(s_raw, s_red);
+                                float orient   = (sum_raw < 0.0f) ? -1.0f : 1.0f;
+                                if (tid == 0u && has_aux) paux[row] = orient * mean_abs;
+                                if (has_out) {
+                                    float inv_sc = orient / (mean_abs + eps);
+                                    #pragma unroll
+                                    for (uint32_t k = 0u; k < 4u; ++k) {
+                                        uint32_t col = tid + k * 256u;
+                                        if (col < op_D) pout[col] = reg[k] * inv_sc;
+                                    }
+                                }
+                            } else {
+                                ChronoKahanAcc acc_abs, acc_raw;
+                                acc_abs.init();
+                                acc_raw.init();
+                                for (uint32_t col = tid; col < op_D; col += 256u) {
+                                    float v = pa[col];
+                                    acc_abs.add(GPU_FABSF(v));
+                                    acc_raw.add(v);
+                                }
+                                float mean_abs = cvm_block_reduce_sum_256(acc_abs.result(), s_red) * inv_d;
+                                float sum_raw  = cvm_block_reduce_sum_256(acc_raw.result(), s_red);
+                                float orient   = (sum_raw < 0.0f) ? -1.0f : 1.0f;
+                                if (tid == 0u && has_aux) paux[row] = orient * mean_abs;
+                                if (has_out) {
+                                    float inv_sc = orient / (mean_abs + eps);
+                                    for (uint32_t col = tid; col < op_D; col += 256u) {
+                                        pout[col] = pa[col] * inv_sc;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_AXPBY: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const bool has_b = (off_b != CVM_NULL_OFF);
+                            const bool b_1d  = (flags & 1u) != 0u;
+                            const float* pb = has_b
+                                ? (cvm_ptr_r(arena_base, off_b) + (b_1d ? 0ull : row_off))
+                                : nullptr;
+                            const float alpha = GPU_BITCAST_F32(param0);
+                            const float beta  = GPU_BITCAST_F32(param1);
+                            for (uint32_t col = tid; col < op_D; col += 256u) {
+                                float vb = has_b ? pb[col] : 0.0f;
+                                pout[col] = GPU_FMAF(alpha, pa[col], beta * vb);
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_VEC_FMA: {
+                        if (off_a != CVM_NULL_OFF && off_out != CVM_NULL_OFF) {
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + row_off;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const bool has_b = (off_b != CVM_NULL_OFF);
+                            const bool has_c = (off_c != CVM_NULL_OFF);
+                            const bool b_1d  = (flags & 1u) != 0u;
+                            const bool c_1d  = (flags & 2u) != 0u;
+                            const float* pb = has_b
+                                ? (cvm_ptr_r(arena_base, off_b) + (b_1d ? 0ull : row_off))
+                                : nullptr;
+                            const float* pc_ptr = has_c
+                                ? (cvm_ptr_r(arena_base, off_c) + (c_1d ? 0ull : row_off))
+                                : nullptr;
+                            for (uint32_t col = tid; col < op_D; col += 256u) {
+                                float vb = has_b ? pb[col] : 1.0f;
+                                float vc = has_c ? pc_ptr[col] : 0.0f;
+                                pout[col] = GPU_FMAF(pa[col], vb, vc);
+                            }
+                        }
+                        break;
+                    }
+
+                    default:
+                        break;
+                }
+            }
+
+            // Sync LDS before next instruction reloads s_op (preserves L0v$ across tid-striped ops!).
+            GPU_LDS_BARRIER();
+        }
+    }
+
+    if (sync_scratch && blockIdx.x == 0u && tid == 0u) {
+        sync_scratch[0] = eff_ops;
+    }
+}

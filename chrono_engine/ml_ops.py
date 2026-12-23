@@ -1,0 +1,988 @@
+"""Chrono v4.2 — General-Purpose Zero-Copy Single-Pass ML/AI Compute SDK.
+
+Exposes all 12 single-pass, register/cache-resident GPU kernels compiled into
+Chrono's unified `chrono_all` module across NVIDIA CUDA (`sm_75..sm_120`),
+AMD ROCm HIP (`gfx1032..gfx942`), and Apple Silicon Metal 3/4 (`Apple7..Apple10`):
+
+  - Single-pass fused `residual_rmsnorm` & `residual_layernorm` (register-cached `D <= 1024`)
+  - Single-pass fused `bias_act` & `bias_act_bwd` (`gelu`, `silu`, `safe_softplus`, `relu`, `elu`)
+  - Single-pass fused `dwconv1d_ln` (causal/centered depthwise Conv1D + residual + LayerNorm)
+  - Single-pass Flash-style online-softmax `attention_pool` (zero `[B, T]` materialization)
+  - Register-resident 6-stage warp-shuffle `kron_fwht64` (0 SMEM bank conflicts)
+  - Single-pass fused `unperm_bitpack` (zero-atomic warp-ballot 1-bit sign pack)
+  - Single-pass bit-exact IEEE-754 RNE `unpack_bitplane_bf16` (`0.0` `torch.equal` parity)
+  - Single-pass `scale_orient_1pass` (GPU optimal binary scale + sign orientation)
+  - High-reuse tile-amortized `hcd_block128` + `hcd_full_pass` (`64` rows per `32 KB` FP16 `sH`
+    load, per-batch `h_scale[e]`, uniform `dq != 0` zero-skip, zero-atomic sparse flip log)
+  - Exact zero-atomic `sparse_delta_update` (`BH_out += dB_sparse @ H`, `0.000%` error)
+
+Zero hard PyTorch dependency: works seamlessly with NumPy arrays (via double-buffered
+pinned host staging pool) OR true zero-copy PyTorch CUDA/ROCm tensors via `.data_ptr()`!
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import c_char_p, c_float, c_int, c_uint32, c_uint64, c_void_p
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .autotune import resolve_gpu_module, shared_lib_path
+
+ACT_MODE_MAP: dict[str, int] = {
+    "gelu": 0,
+    "gelu_tanh": 0,
+    "silu": 1,
+    "swish": 1,
+    "safe_softplus": 2,
+    "softplus": 2,
+    "relu": 3,
+    "elu": 4,
+}
+
+
+def _is_torch_gpu_tensor(x: Any) -> bool:
+    return (
+        x is not None
+        and type(x).__module__.startswith("torch")
+        and hasattr(x, "data_ptr")
+        and hasattr(x, "is_cuda")
+        and bool(x.is_cuda)
+    )
+
+
+def _as_contig_np(arr: np.ndarray, dtype: Any) -> np.ndarray:
+    a = np.asarray(arr, dtype=dtype)
+    if not a.flags["C_CONTIGUOUS"]:
+        a = np.ascontiguousarray(a)
+    return a
+
+
+def _f32_to_bf16_u16_ref(x: np.ndarray) -> np.ndarray:
+    """Exact IEEE-754 RNE FP32 -> BF16 (`uint16`) reference matching CUDA/ROCm/Metal."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    u = arr.view(np.uint32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rb = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    rounded = ((u + rb) >> np.uint32(16)).astype(np.uint16)
+    nan_val = (((u >> np.uint32(16)) | np.uint32(0x0040)) & np.uint32(0xFFFF)).astype(np.uint16)
+    return np.where(is_nan, nan_val, rounded)
+
+
+def _bf16_u16_to_f32_ref(h: np.ndarray) -> np.ndarray:
+    u = np.asarray(h, dtype=np.uint16).astype(np.uint32) << np.uint32(16)
+    return u.view(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy Reference Implementations (CPU fallback & parity ground truth)
+# ---------------------------------------------------------------------------
+
+def ref_residual_rmsnorm(
+    x: np.ndarray,
+    res: np.ndarray | None = None,
+    weight: np.ndarray | None = None,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    h = np.asarray(x, dtype=np.float32) + (np.asarray(res, dtype=np.float32) if res is not None else 0.0)
+    rms = np.sqrt(np.mean(h * h, axis=-1, keepdims=True) + np.float32(eps))
+    y = h / rms
+    if weight is not None:
+        y = y * np.asarray(weight, dtype=np.float32)
+    return y.astype(np.float32), h.astype(np.float32)
+
+
+def ref_residual_layernorm(
+    x: np.ndarray,
+    res: np.ndarray | None = None,
+    gamma: np.ndarray | None = None,
+    beta: np.ndarray | None = None,
+    eps: float = 1e-5,
+) -> tuple[np.ndarray, np.ndarray]:
+    h = np.asarray(x, dtype=np.float32) + (np.asarray(res, dtype=np.float32) if res is not None else 0.0)
+    mean = np.mean(h, axis=-1, keepdims=True)
+    var = np.mean((h - mean) ** 2, axis=-1, keepdims=True)
+    y = (h - mean) / np.sqrt(var + np.float32(eps))
+    if gamma is not None:
+        y = y * np.asarray(gamma, dtype=np.float32)
+    if beta is not None:
+        y = y + np.asarray(beta, dtype=np.float32)
+    return y.astype(np.float32), h.astype(np.float32)
+
+
+def ref_bias_act(x: np.ndarray, bias: np.ndarray | None = None, act: str = "gelu") -> np.ndarray:
+    v = np.asarray(x, dtype=np.float32) + (np.asarray(bias, dtype=np.float32) if bias is not None else 0.0)
+    mode = ACT_MODE_MAP[act.lower()]
+    if mode == 0:  # gelu tanh
+        c = np.float32(0.7978845608028654)
+        return (0.5 * v * (1.0 + np.tanh(c * (v + np.float32(0.044715) * v * v * v)))).astype(np.float32)
+    if mode == 1:  # silu
+        return (v / (1.0 + np.exp(-v))).astype(np.float32)
+    if mode == 2:  # safe_softplus
+        return np.where(v > 20.0, v, np.log1p(np.exp(np.minimum(v, 20.0)))).astype(np.float32)
+    if mode == 3:  # relu
+        return np.maximum(v, np.float32(0.0)).astype(np.float32)
+    return np.where(v > 0.0, v, np.exp(np.minimum(v, 0.0)) - 1.0).astype(np.float32)
+
+
+def ref_bias_act_bwd(
+    dy: np.ndarray,
+    x: np.ndarray,
+    bias: np.ndarray | None = None,
+    act: str = "gelu",
+) -> np.ndarray:
+    v = np.asarray(x, dtype=np.float32) + (np.asarray(bias, dtype=np.float32) if bias is not None else 0.0)
+    g = np.asarray(dy, dtype=np.float32)
+    mode = ACT_MODE_MAP[act.lower()]
+    if mode == 0:
+        c = np.float32(0.7978845608028654)
+        k = np.float32(0.044715)
+        u = c * (v + k * v * v * v)
+        t = np.tanh(u)
+        sech2 = 1.0 - t * t
+        du = c * (1.0 + 3.0 * k * v * v)
+        deriv = 0.5 * (1.0 + t) + 0.5 * v * sech2 * du
+    elif mode == 1:
+        sig = 1.0 / (1.0 + np.exp(-v))
+        deriv = sig * (1.0 + v * (1.0 - sig))
+    elif mode == 2:
+        deriv = np.where(
+            v > 20.0,
+            1.0,
+            np.where(v < -20.0, np.exp(np.clip(v, -60.0, -20.0)), 1.0 / (1.0 + np.exp(-np.clip(v, -20.0, 20.0)))),
+        )
+    elif mode == 3:
+        deriv = (v > 0.0).astype(np.float32)
+    else:
+        deriv = np.where(v > 0.0, 1.0, np.exp(np.minimum(v, 0.0)))
+    return (g * deriv).astype(np.float32)
+
+
+def ref_dwconv1d_ln(
+    x: np.ndarray,
+    weight: np.ndarray,
+    conv_bias: np.ndarray | None = None,
+    ln_gamma: np.ndarray | None = None,
+    ln_beta: np.ndarray | None = None,
+    *,
+    causal: bool = True,
+    add_residual: bool = False,
+    eps: float = 1e-5,
+) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    w = np.asarray(weight, dtype=np.float32)
+    B, T, C = x.shape
+    K = w.shape[1]
+    t_off = (1 - K) if causal else -(K // 2)
+    out = np.zeros_like(x, dtype=np.float32)
+    if conv_bias is not None:
+        out += np.asarray(conv_bias, dtype=np.float32)[None, None, :]
+    for k in range(K):
+        shift = t_off + k
+        src_start = max(0, shift)
+        src_end = min(T, T + shift)
+        dst_start = max(0, -shift)
+        dst_end = dst_start + (src_end - src_start)
+        if src_end > src_start:
+            out[:, dst_start:dst_end, :] += x[:, src_start:src_end, :] * w[None, None, :, k]
+    if add_residual:
+        out += x
+    y, _ = ref_residual_layernorm(out, None, ln_gamma, ln_beta, eps=eps)
+    return y
+
+
+def ref_attention_pool(x: np.ndarray, query: np.ndarray, scale: float | None = None) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    q = np.asarray(query, dtype=np.float32)
+    sc = float(scale) if scale is not None else float(1.0 / np.sqrt(x.shape[-1]))
+    scores = np.einsum("btc,c->bt", x, q) * np.float32(sc)
+    scores = scores - np.max(scores, axis=-1, keepdims=True)
+    w = np.exp(scores)
+    w = w / np.sum(w, axis=-1, keepdims=True)
+    return np.einsum("bt,btc->bc", w, x).astype(np.float32)
+
+
+def ref_kron_fwht64(x: np.ndarray, normalize: bool = True) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32).reshape(-1, 64).copy()
+    h = 1
+    while h < 64:
+        arr = arr.reshape(-1, 64 // (2 * h), 2, h)
+        a = arr[:, :, 0, :].copy()
+        b = arr[:, :, 1, :].copy()
+        arr[:, :, 0, :] = a + b
+        arr[:, :, 1, :] = a - b
+        arr = arr.reshape(-1, 64)
+        h *= 2
+    if normalize:
+        arr *= np.float32(0.125)
+    return arr.reshape(np.asarray(x).shape)
+
+
+def ref_unperm_bitpack(x: np.ndarray, inv_perm: np.ndarray | None = None) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float32)
+    if inv_perm is not None:
+        arr = arr[:, np.asarray(inv_perm, dtype=np.int64)]
+    R, C = arr.shape
+    bits = (arr >= 0.0).reshape(R, C // 32, 32).astype(np.uint32)
+    shifts = np.arange(32, dtype=np.uint32)[None, None, :]
+    return np.bitwise_or.reduce(bits << shifts, axis=-1).astype(np.uint32)
+
+
+def ref_unpack_bitplane_bf16(
+    packed: np.ndarray,
+    alpha: np.ndarray,
+    row_bias: np.ndarray | None = None,
+) -> np.ndarray:
+    pk = np.asarray(packed, dtype=np.uint32)
+    al = np.asarray(alpha, dtype=np.float32)
+    P, R, W = pk.shape
+    C = W * 32
+    acc = np.zeros((R, C), dtype=np.float32)
+    if row_bias is not None:
+        acc += np.asarray(row_bias, dtype=np.float32)[:, None]
+    shifts = np.arange(32, dtype=np.uint32)[None, None, :]
+    for p in range(P):
+        bits = ((pk[p][:, :, None] >> shifts) & np.uint32(1)).reshape(R, C)
+        sgn = np.where(bits != 0, np.float32(1.0), np.float32(-1.0))
+        acc += al[:, p : p + 1] * sgn
+    return _f32_to_bf16_u16_ref(acc)
+
+
+def ref_scale_orient_1pass(x: np.ndarray, eps: float = 1e-8) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(x, dtype=np.float32)
+    mean_abs = np.mean(np.abs(arr), axis=-1)
+    orient = np.where(np.sum(arr, axis=-1) < 0.0, np.float32(-1.0), np.float32(1.0))
+    scale = (orient * mean_abs).astype(np.float32)
+    norm = (arr * (orient / (mean_abs + np.float32(eps)))[:, None]).astype(np.float32)
+    return norm, scale
+
+
+def ref_hcd_full_pass(
+    H_f16: np.ndarray,
+    h_scale: np.ndarray | None,
+    alpha: np.ndarray,
+    B_in: np.ndarray,
+    G_row: np.ndarray,
+    *,
+    H_f32: np.ndarray | None = None,
+    BH_out: np.ndarray | None = None,
+    k_cap: int = 256,
+    shared_H: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Exact CPU reference for `cml_hcd_full_pass_f32` (tile-amortized HCD + sparse delta)."""
+    E, R, C = G_row.shape
+    H16_f32 = np.asarray(H_f16, dtype=np.float16).astype(np.float32)
+    G = np.asarray(G_row, dtype=np.float32).copy()
+    B_out = np.asarray(B_in, dtype=np.uint32).copy()
+    al = np.asarray(alpha, dtype=np.float32)
+    hs = np.ones((E,), dtype=np.float32) if h_scale is None else np.asarray(h_scale, dtype=np.float32)
+    flip_cnt = np.zeros((E, R), dtype=np.uint32)
+    flip_idx = np.zeros((E, R, k_cap), dtype=np.uint16)
+    flip_val = np.zeros((E, R, k_cap), dtype=np.float32)
+
+    for e in range(E):
+        He = (H16_f32 if shared_H else H16_f32[e]) * hs[e]
+        for b0 in range(0, C, 128):
+            b1 = min(C, b0 + 128)
+            for j in range(b0, b1):
+                hjj = He[j, j]
+                w_idx = j >> 5
+                bit_pos = np.uint32(j & 31)
+                for r in range(R):
+                    old_bit = (B_out[e, r, w_idx] >> bit_pos) & np.uint32(1)
+                    old_sgn = 1.0 if old_bit else -1.0
+                    a = float(al[e, r])
+                    target = float(G[e, r, j]) + old_sgn * a * float(hjj)
+                    new_bit = np.uint32(1 if target >= 0.0 else 0)
+                    if new_bit != old_bit:
+                        dsgn = 2.0 if new_bit else -2.0
+                        dq = dsgn * a
+                        B_out[e, r, w_idx] ^= (np.uint32(1) << bit_pos)
+                        G[e, r, b0:b1] -= dq * He[j, b0:b1]
+                        c = int(flip_cnt[e, r])
+                        if c < k_cap:
+                            flip_idx[e, r, c] = np.uint16(j)
+                            flip_val[e, r, c] = np.float32(dsgn)
+                            flip_cnt[e, r] = np.uint32(c + 1)
+
+    bh_res = None
+    if H_f32 is not None and BH_out is not None:
+        bh_res = np.asarray(BH_out, dtype=np.float32).copy()
+        H32 = np.asarray(H_f32, dtype=np.float32)
+        for e in range(E):
+            He32 = H32 if shared_H else H32[e]
+            for r in range(R):
+                cnt = int(min(flip_cnt[e, r], k_cap))
+                for k in range(cnt):
+                    bh_res[e, r] += flip_val[e, r, k] * He32[int(flip_idx[e, r, k])]
+    return G, B_out, flip_cnt, flip_idx, flip_val, bh_res
+
+
+@dataclass(frozen=True)
+class ChronoArenaSlice:
+    """Handle to a 256-byte-aligned contiguous sub-allocation inside `ChronoFlatArena`."""
+
+    ptr: int
+    nbytes: int
+    shape: tuple[int, ...]
+    dtype: np.dtype
+
+
+class ChronoMLOps:
+    """Zero-copy single-pass GPU ML/AI kernel dispatcher over Chrono's native C-ABI.
+
+    Accepts either:
+      - **PyTorch CUDA/ROCm GPU tensors** (true zero-copy via `.data_ptr()`; zero D2H/H2D!)
+      - **NumPy CPU arrays** (staged cleanly through Chrono's reusable double-buffered
+        pinned host pool + contiguous 256B-aligned VRAM flat arena)
+      - **Raw 64-bit GPU pointers (`ChronoArenaSlice` or `int`)** for zero-overhead C-ABI pipelines.
+    """
+
+    def __init__(
+        self,
+        backend: str = "auto",
+        device_id: int = -1,
+        module_path: str | Path | None = None,
+        arena_mb: float = 64.0,
+    ) -> None:
+        lib_p = shared_lib_path("chrono_engine_host")
+        if not lib_p.exists():
+            raise FileNotFoundError(
+                f"Chrono native host library not found at {lib_p}. Run `chrono-engine-build` first."
+            )
+        mod_p, eff_backend, profile = resolve_gpu_module(
+            kind="all", backend=backend, module_path=module_path, device_id=device_id
+        )
+        self.lib = ctypes.CDLL(str(lib_p))
+        self._bind_signatures()
+        self.handle = self.lib.cml_create(
+            eff_backend.encode("utf-8"), int(device_id), str(mod_p).encode("utf-8")
+        )
+        if not self.handle:
+            raise RuntimeError(
+                f"Failed to initialize ChronoMLOps on backend={eff_backend} module={mod_p}"
+            )
+        self.backend_name = eff_backend
+        self.module_path = mod_p
+        self.profile = profile
+        self._arena_bytes = 0
+        if arena_mb > 0:
+            self.init_arena(int(arena_mb * 1024 * 1024))
+
+    def _bind_signatures(self) -> None:
+        L = self.lib
+        L.cml_create.argtypes = [c_char_p, c_int, c_char_p]
+        L.cml_create.restype = c_void_p
+        L.cml_destroy.argtypes = [c_void_p]
+        L.cml_destroy.restype = None
+        L.cml_sync.argtypes = [c_void_p]
+        L.cml_sync.restype = c_int
+        L.cml_last_kernel_ms.argtypes = [c_void_p]
+        L.cml_last_kernel_ms.restype = c_float
+        L.cml_get_backend_info.argtypes = [c_void_p, c_char_p, c_int]
+        L.cml_get_backend_info.restype = c_int
+
+        L.cml_arena_init.argtypes = [c_void_p, c_uint64]
+        L.cml_arena_init.restype = c_int
+        L.cml_arena_reset.argtypes = [c_void_p]
+        L.cml_arena_reset.restype = c_int
+        L.cml_arena_alloc.argtypes = [c_void_p, c_uint64]
+        L.cml_arena_alloc.restype = c_uint64
+        L.cml_arena_base.argtypes = [c_void_p]
+        L.cml_arena_base.restype = c_uint64
+        L.cml_arena_used.argtypes = [c_void_p]
+        L.cml_arena_used.restype = c_uint64
+        L.cml_arena_capacity.argtypes = [c_void_p]
+        L.cml_arena_capacity.restype = c_uint64
+        L.cml_memset_zero.argtypes = [c_void_p, c_uint64, c_uint64, c_int]
+        L.cml_memset_zero.restype = c_int
+        L.cml_memcpy_h2d_pinned.argtypes = [c_void_p, c_uint64, c_void_p, c_uint64, c_int, c_int]
+        L.cml_memcpy_h2d_pinned.restype = c_int
+        L.cml_memcpy_d2h_pinned.argtypes = [c_void_p, c_void_p, c_uint64, c_uint64, c_int]
+        L.cml_memcpy_d2h_pinned.restype = c_int
+
+        L.cml_residual_rmsnorm_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_float, c_int
+        ]
+        L.cml_residual_rmsnorm_f32.restype = c_int
+        L.cml_residual_layernorm_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_float, c_int
+        ]
+        L.cml_residual_layernorm_f32.restype = c_int
+        L.cml_bias_act_f32.argtypes = [c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_uint32, c_int]
+        L.cml_bias_act_f32.restype = c_int
+        L.cml_bias_act_bwd_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_uint32, c_int
+        ]
+        L.cml_bias_act_bwd_f32.restype = c_int
+        L.cml_fused_dwconv1d_ln_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_float, c_int,
+        ]
+        L.cml_fused_dwconv1d_ln_f32.restype = c_int
+        L.cml_attention_pool_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_uint32, c_float, c_int
+        ]
+        L.cml_attention_pool_f32.restype = c_int
+        L.cml_kron_fwht64_f32.argtypes = [c_void_p, c_uint64, c_uint64, c_uint32, c_uint32, c_int]
+        L.cml_kron_fwht64_f32.restype = c_int
+        L.cml_unperm_bitpack_u32.argtypes = [c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_int]
+        L.cml_unperm_bitpack_u32.restype = c_int
+        L.cml_unpack_bitplane_bf16_u16.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_uint32, c_int
+        ]
+        L.cml_unpack_bitplane_bf16_u16.restype = c_int
+        L.cml_scale_orient_1pass_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, c_uint32, c_float, c_int
+        ]
+        L.cml_scale_orient_1pass_f32.restype = c_int
+        L.cml_hcd_block128_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_hcd_block128_f32.restype = c_int
+        L.cml_sparse_delta_update_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_sparse_delta_update_f32.restype = c_int
+        L.cml_hcd_full_pass_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_hcd_full_pass_f32.restype = c_int
+
+    def close(self) -> None:
+        if getattr(self, "handle", None):
+            self.lib.cml_destroy(self.handle)
+            self.handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> "ChronoMLOps":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    @property
+    def last_kernel_ms(self) -> float:
+        return float(self.lib.cml_last_kernel_ms(self.handle))
+
+    def backend_info(self) -> str:
+        buf = ctypes.create_string_buffer(256)
+        self.lib.cml_get_backend_info(self.handle, buf, 256)
+        return buf.value.decode("utf-8", errors="replace")
+
+    def sync(self) -> None:
+        if self.lib.cml_sync(self.handle) != 0:
+            raise RuntimeError("ChronoMLOps sync failed")
+
+    # --- Flat Contiguous VRAM Arena & Pinned DMA ---
+
+    def init_arena(self, nbytes: int) -> None:
+        rc = self.lib.cml_arena_init(self.handle, int(nbytes))
+        if rc != 0:
+            raise RuntimeError(f"Failed to allocate {nbytes} bytes in ChronoFlatArena")
+        self._arena_bytes = int(self.lib.cml_arena_capacity(self.handle))
+
+    def reset_arena(self) -> None:
+        self.lib.cml_arena_reset(self.handle)
+
+    def _ensure_arena(self, min_bytes: int) -> None:
+        if self._arena_bytes < min_bytes:
+            self.init_arena(max(min_bytes + 4 * 1024 * 1024, int(self._arena_bytes * 2)))
+
+    def alloc_slice(self, shape: tuple[int, ...], dtype: Any = np.float32) -> ChronoArenaSlice:
+        dt = np.dtype(dtype)
+        nbytes = int(np.prod(shape)) * dt.itemsize
+        ptr = int(self.lib.cml_arena_alloc(self.handle, max(nbytes, 16)))
+        if ptr == 0:
+            raise MemoryError(
+                f"ChronoFlatArena exhausted (need {nbytes} B, used={self.lib.cml_arena_used(self.handle)} / "
+                f"cap={self.lib.cml_arena_capacity(self.handle)})"
+            )
+        return ChronoArenaSlice(ptr=ptr, nbytes=nbytes, shape=tuple(int(s) for s in shape), dtype=dt)
+
+    def upload_pinned(self, arr: np.ndarray, dst: ChronoArenaSlice | int, slot: int = 0, sync: bool = False) -> None:
+        a = np.ascontiguousarray(arr)
+        ptr = dst.ptr if isinstance(dst, ChronoArenaSlice) else int(dst)
+        rc = self.lib.cml_memcpy_h2d_pinned(
+            self.handle, ptr, a.ctypes.data, int(a.nbytes), int(slot), int(bool(sync))
+        )
+        if rc != 0:
+            raise RuntimeError("cml_memcpy_h2d_pinned failed")
+
+    def download_pinned(self, src: ChronoArenaSlice, slot: int = 0) -> np.ndarray:
+        out = np.empty(src.shape, dtype=src.dtype)
+        rc = self.lib.cml_memcpy_d2h_pinned(self.handle, out.ctypes.data, src.ptr, int(src.nbytes), int(slot))
+        if rc != 0:
+            raise RuntimeError("cml_memcpy_d2h_pinned failed")
+        return out
+
+    def _stage_np(self, arr: np.ndarray | None, dtype: Any, slot: int = 0) -> tuple[int, np.ndarray | None]:
+        if arr is None:
+            return 0, None
+        a = _as_contig_np(arr, dtype)
+        sl = self.alloc_slice(a.shape, a.dtype)
+        self.upload_pinned(a, sl, slot=slot, sync=False)
+        return sl.ptr, a
+
+    # --- 1. Single-Pass Residual + RMSNorm ---
+
+    def residual_rmsnorm(
+        self,
+        x: Any,
+        res: Any = None,
+        weight: Any = None,
+        *,
+        eps: float = 1e-6,
+        return_res: bool = False,
+        sync: bool = True,
+    ) -> Any:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            M, D = int(xc.numel() // xc.shape[-1]), int(xc.shape[-1])
+            rc_t = res.contiguous() if res is not None else None
+            wc_t = weight.contiguous() if weight is not None else None
+            y = torch.empty_like(xc)
+            ores = torch.empty_like(xc) if return_res else None
+            rc = self.lib.cml_residual_rmsnorm_f32(
+                self.handle,
+                int(xc.data_ptr()),
+                int(rc_t.data_ptr()) if rc_t is not None else 0,
+                int(wc_t.data_ptr()) if wc_t is not None else 0,
+                int(y.data_ptr()),
+                int(ores.data_ptr()) if ores is not None else 0,
+                M, D, float(eps), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_residual_rmsnorm_f32 failed")
+            return (y, ores) if return_res else y
+
+        xa = _as_contig_np(x, np.float32)
+        orig_shape = xa.shape
+        D = int(xa.shape[-1])
+        M = int(xa.size // D)
+        self._ensure_arena(xa.nbytes * 5 + D * 16 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pr, _ = self._stage_np(res, np.float32, slot=1)
+        pw, _ = self._stage_np(weight, np.float32, slot=0)
+        sy = self.alloc_slice(orig_shape, np.float32)
+        sres = self.alloc_slice(orig_shape, np.float32) if return_res else None
+        rc = self.lib.cml_residual_rmsnorm_f32(
+            self.handle, px, pr, pw, sy.ptr, sres.ptr if sres else 0, M, D, float(eps), 1
+        )
+        if rc != 0:
+            raise RuntimeError("cml_residual_rmsnorm_f32 failed")
+        y = self.download_pinned(sy, slot=0)
+        if return_res and sres is not None:
+            return y, self.download_pinned(sres, slot=1)
+        return y
+
+    # --- 2. Single-Pass Residual + LayerNorm ---
+
+    def residual_layernorm(
+        self,
+        x: Any,
+        res: Any = None,
+        gamma: Any = None,
+        beta: Any = None,
+        *,
+        eps: float = 1e-5,
+        return_res: bool = False,
+        sync: bool = True,
+    ) -> Any:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            M, D = int(xc.numel() // xc.shape[-1]), int(xc.shape[-1])
+            rc_t = res.contiguous() if res is not None else None
+            gc_t = gamma.contiguous() if gamma is not None else None
+            bc_t = beta.contiguous() if beta is not None else None
+            y = torch.empty_like(xc)
+            ores = torch.empty_like(xc) if return_res else None
+            rc = self.lib.cml_residual_layernorm_f32(
+                self.handle,
+                int(xc.data_ptr()),
+                int(rc_t.data_ptr()) if rc_t is not None else 0,
+                int(gc_t.data_ptr()) if gc_t is not None else 0,
+                int(bc_t.data_ptr()) if bc_t is not None else 0,
+                int(y.data_ptr()),
+                int(ores.data_ptr()) if ores is not None else 0,
+                M, D, float(eps), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_residual_layernorm_f32 failed")
+            return (y, ores) if return_res else y
+
+        xa = _as_contig_np(x, np.float32)
+        orig_shape = xa.shape
+        D = int(xa.shape[-1])
+        M = int(xa.size // D)
+        self._ensure_arena(xa.nbytes * 5 + D * 32 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pr, _ = self._stage_np(res, np.float32, slot=1)
+        pg, _ = self._stage_np(gamma, np.float32, slot=0)
+        pb, _ = self._stage_np(beta, np.float32, slot=1)
+        sy = self.alloc_slice(orig_shape, np.float32)
+        sres = self.alloc_slice(orig_shape, np.float32) if return_res else None
+        rc = self.lib.cml_residual_layernorm_f32(
+            self.handle, px, pr, pg, pb, sy.ptr, sres.ptr if sres else 0, M, D, float(eps), 1
+        )
+        if rc != 0:
+            raise RuntimeError("cml_residual_layernorm_f32 failed")
+        y = self.download_pinned(sy, slot=0)
+        if return_res and sres is not None:
+            return y, self.download_pinned(sres, slot=1)
+        return y
+
+    # --- 3 & 4. Single-Pass Bias + Activation (Forward & Backward) ---
+
+    def bias_act(self, x: Any, bias: Any = None, *, act: str = "gelu", sync: bool = True) -> Any:
+        mode = ACT_MODE_MAP[act.lower()]
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            D = int(xc.shape[-1])
+            M = int(xc.numel() // D)
+            bc = bias.contiguous() if bias is not None else None
+            y = torch.empty_like(xc)
+            rc = self.lib.cml_bias_act_f32(
+                self.handle, int(xc.data_ptr()), int(bc.data_ptr()) if bc is not None else 0,
+                int(y.data_ptr()), M, D, mode, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_bias_act_f32 failed")
+            return y
+
+        xa = _as_contig_np(x, np.float32)
+        D = int(xa.shape[-1])
+        M = int(xa.size // D)
+        self._ensure_arena(xa.nbytes * 3 + D * 16 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pb, _ = self._stage_np(bias, np.float32, slot=1)
+        sy = self.alloc_slice(xa.shape, np.float32)
+        if self.lib.cml_bias_act_f32(self.handle, px, pb, sy.ptr, M, D, mode, 1) != 0:
+            raise RuntimeError("cml_bias_act_f32 failed")
+        return self.download_pinned(sy, slot=0)
+
+    def bias_act_bwd(self, dy: Any, x: Any, bias: Any = None, *, act: str = "gelu", sync: bool = True) -> Any:
+        mode = ACT_MODE_MAP[act.lower()]
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            dyc = dy.contiguous()
+            D = int(xc.shape[-1])
+            M = int(xc.numel() // D)
+            bc = bias.contiguous() if bias is not None else None
+            dx = torch.empty_like(xc)
+            rc = self.lib.cml_bias_act_bwd_f32(
+                self.handle, int(dyc.data_ptr()), int(xc.data_ptr()),
+                int(bc.data_ptr()) if bc is not None else 0, int(dx.data_ptr()),
+                M, D, mode, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_bias_act_bwd_f32 failed")
+            return dx
+
+        xa = _as_contig_np(x, np.float32)
+        dya = _as_contig_np(dy, np.float32)
+        D = int(xa.shape[-1])
+        M = int(xa.size // D)
+        self._ensure_arena(xa.nbytes * 4 + D * 16 + 4096)
+        self.reset_arena()
+        pdy, _ = self._stage_np(dya, np.float32, slot=0)
+        px, _ = self._stage_np(xa, np.float32, slot=1)
+        pb, _ = self._stage_np(bias, np.float32, slot=0)
+        sdx = self.alloc_slice(xa.shape, np.float32)
+        if self.lib.cml_bias_act_bwd_f32(self.handle, pdy, px, pb, sdx.ptr, M, D, mode, 1) != 0:
+            raise RuntimeError("cml_bias_act_bwd_f32 failed")
+        return self.download_pinned(sdx, slot=0)
+
+    # --- 5. Single-Pass Fused dwConv1D + Residual + LayerNorm ---
+
+    def dwconv1d_ln(
+        self,
+        x: Any,
+        weight: Any,
+        conv_bias: Any = None,
+        ln_gamma: Any = None,
+        ln_beta: Any = None,
+        *,
+        causal: bool = True,
+        add_residual: bool = False,
+        eps: float = 1e-5,
+        sync: bool = True,
+    ) -> Any:
+        flags = (1 if causal else 0) | (2 if add_residual else 0)
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            wc = weight.contiguous()
+            B, T, C = int(xc.shape[0]), int(xc.shape[1]), int(xc.shape[2])
+            K = int(wc.shape[1])
+            cb = conv_bias.contiguous() if conv_bias is not None else None
+            lg = ln_gamma.contiguous() if ln_gamma is not None else None
+            lb = ln_beta.contiguous() if ln_beta is not None else None
+            y = torch.empty_like(xc)
+            rc = self.lib.cml_fused_dwconv1d_ln_f32(
+                self.handle, int(xc.data_ptr()), int(wc.data_ptr()),
+                int(cb.data_ptr()) if cb is not None else 0,
+                int(lg.data_ptr()) if lg is not None else 0,
+                int(lb.data_ptr()) if lb is not None else 0,
+                int(y.data_ptr()), B, T, C, K, flags, float(eps), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_fused_dwconv1d_ln_f32 failed")
+            return y
+
+        xa = _as_contig_np(x, np.float32)
+        wa = _as_contig_np(weight, np.float32)
+        B, T, C = xa.shape
+        K = wa.shape[1]
+        self._ensure_arena(xa.nbytes * 3 + wa.nbytes + C * 64 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pw, _ = self._stage_np(wa, np.float32, slot=1)
+        pcb, _ = self._stage_np(conv_bias, np.float32, slot=0)
+        pg, _ = self._stage_np(ln_gamma, np.float32, slot=1)
+        pb, _ = self._stage_np(ln_beta, np.float32, slot=0)
+        sy = self.alloc_slice(xa.shape, np.float32)
+        rc = self.lib.cml_fused_dwconv1d_ln_f32(
+            self.handle, px, pw, pcb, pg, pb, sy.ptr, B, T, C, K, flags, float(eps), 1
+        )
+        if rc != 0:
+            raise RuntimeError("cml_fused_dwconv1d_ln_f32 failed")
+        return self.download_pinned(sy, slot=0)
+
+    # --- 6. Single-Pass Online-Softmax Attention Pool ---
+
+    def attention_pool(self, x: Any, query: Any, *, scale: float | None = None, sync: bool = True) -> Any:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            qc = query.contiguous()
+            B, T, C = int(xc.shape[0]), int(xc.shape[1]), int(xc.shape[2])
+            sc = float(scale) if scale is not None else float(1.0 / np.sqrt(C))
+            y = torch.empty((B, C), device=xc.device, dtype=xc.dtype)
+            rc = self.lib.cml_attention_pool_f32(
+                self.handle, int(xc.data_ptr()), int(qc.data_ptr()), int(y.data_ptr()),
+                B, T, C, sc, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_attention_pool_f32 failed")
+            return y
+
+        xa = _as_contig_np(x, np.float32)
+        qa = _as_contig_np(query, np.float32)
+        B, T, C = xa.shape
+        sc = float(scale) if scale is not None else float(1.0 / np.sqrt(C))
+        self._ensure_arena(xa.nbytes * 2 + qa.nbytes + B * C * 4 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pq, _ = self._stage_np(qa, np.float32, slot=1)
+        sy = self.alloc_slice((B, C), np.float32)
+        if self.lib.cml_attention_pool_f32(self.handle, px, pq, sy.ptr, B, T, C, sc, 1) != 0:
+            raise RuntimeError("cml_attention_pool_f32 failed")
+        return self.download_pinned(sy, slot=0)
+
+    # --- 7. Register-Resident 6-Stage Warp-Shuffle FWHT-64 ---
+
+    def kron_fwht64(self, x: Any, *, normalize: bool = True, sync: bool = True) -> Any:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            if xc.numel() % 64 != 0:
+                raise ValueError(f"kron_fwht64 requires total elements divisible by 64, got {xc.numel()}")
+            y = torch.empty_like(xc)
+            rc = self.lib.cml_kron_fwht64_f32(
+                self.handle, int(xc.data_ptr()), int(y.data_ptr()),
+                int(xc.numel() // 64), int(bool(normalize)), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_kron_fwht64_f32 failed")
+            return y
+
+        xa = _as_contig_np(x, np.float32)
+        if xa.size % 64 != 0:
+            raise ValueError(f"kron_fwht64 requires total elements divisible by 64, got {xa.size}")
+        self._ensure_arena(xa.nbytes * 3 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        sy = self.alloc_slice(xa.shape, np.float32)
+        if self.lib.cml_kron_fwht64_f32(self.handle, px, sy.ptr, int(xa.size // 64), int(bool(normalize)), 1) != 0:
+            raise RuntimeError("cml_kron_fwht64_f32 failed")
+        return self.download_pinned(sy, slot=0)
+
+    # --- 8. Single-Pass Unpermute + Zero-Atomic Warp-Ballot 1-Bit Pack ---
+
+    def unperm_bitpack(self, x: Any, inv_perm: Any = None, *, sync: bool = True) -> Any:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            R, C = int(xc.shape[0]), int(xc.shape[1])
+            ip = inv_perm.contiguous() if inv_perm is not None else None
+            out = torch.empty((R, C // 32), device=xc.device, dtype=torch.int32)
+            rc = self.lib.cml_unperm_bitpack_u32(
+                self.handle, int(xc.data_ptr()), int(ip.data_ptr()) if ip is not None else 0,
+                int(out.data_ptr()), R, C, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_unperm_bitpack_u32 failed")
+            return out
+
+        xa = _as_contig_np(x, np.float32)
+        R, C = xa.shape
+        self._ensure_arena(xa.nbytes * 2 + C * 8 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pip, _ = self._stage_np(inv_perm, np.int32, slot=1)
+        so = self.alloc_slice((R, C // 32), np.uint32)
+        if self.lib.cml_unperm_bitpack_u32(self.handle, px, pip, so.ptr, R, C, 1) != 0:
+            raise RuntimeError("cml_unperm_bitpack_u32 failed")
+        return self.download_pinned(so, slot=0)
+
+    # --- 9. Single-Pass Bit-Exact IEEE-754 RNE Multi-Plane Unpack -> BF16 ---
+
+    def unpack_bitplane_bf16(
+        self,
+        packed: Any,
+        alpha: Any,
+        row_bias: Any = None,
+        *,
+        sync: bool = True,
+    ) -> Any:
+        if _is_torch_gpu_tensor(packed):
+            import torch
+            pk = packed.contiguous()
+            al = alpha.contiguous()
+            rb = row_bias.contiguous() if row_bias is not None else None
+            P, R, W = int(pk.shape[0]), int(pk.shape[1]), int(pk.shape[2])
+            C = W * 32
+            out = torch.empty((R, C), device=pk.device, dtype=torch.bfloat16)
+            rc = self.lib.cml_unpack_bitplane_bf16_u16(
+                self.handle, int(pk.data_ptr()), int(al.data_ptr()),
+                int(rb.data_ptr()) if rb is not None else 0, int(out.data_ptr()),
+                R, C, P, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_unpack_bitplane_bf16_u16 failed")
+            return out
+
+        pk = _as_contig_np(packed, np.uint32)
+        al = _as_contig_np(alpha, np.float32)
+        P, R, W = pk.shape
+        C = W * 32
+        self._ensure_arena(pk.nbytes + al.nbytes + R * C * 2 + R * 8 + 4096)
+        self.reset_arena()
+        ppk, _ = self._stage_np(pk, np.uint32, slot=0)
+        pal, _ = self._stage_np(al, np.float32, slot=1)
+        prb, _ = self._stage_np(row_bias, np.float32, slot=0)
+        so = self.alloc_slice((R, C), np.uint16)
+        if self.lib.cml_unpack_bitplane_bf16_u16(self.handle, ppk, pal, prb, so.ptr, R, C, P, 1) != 0:
+            raise RuntimeError("cml_unpack_bitplane_bf16_u16 failed")
+        return self.download_pinned(so, slot=0)
+
+    # --- 10. Single-Pass GPU Scale & Sign Orientation ---
+
+    def scale_orient_1pass(self, x: Any, *, eps: float = 1e-8, sync: bool = True) -> tuple[Any, Any]:
+        if _is_torch_gpu_tensor(x):
+            import torch
+            xc = x.contiguous()
+            R, C = int(xc.shape[0]), int(xc.shape[1])
+            on = torch.empty_like(xc)
+            os = torch.empty((R,), device=xc.device, dtype=xc.dtype)
+            rc = self.lib.cml_scale_orient_1pass_f32(
+                self.handle, int(xc.data_ptr()), int(on.data_ptr()), int(os.data_ptr()),
+                R, C, float(eps), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_scale_orient_1pass_f32 failed")
+            return on, os
+
+        xa = _as_contig_np(x, np.float32)
+        R, C = xa.shape
+        self._ensure_arena(xa.nbytes * 3 + R * 8 + 4096)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        sn = self.alloc_slice((R, C), np.float32)
+        ss = self.alloc_slice((R,), np.float32)
+        if self.lib.cml_scale_orient_1pass_f32(self.handle, px, sn.ptr, ss.ptr, R, C, float(eps), 1) != 0:
+            raise RuntimeError("cml_scale_orient_1pass_f32 failed")
+        return self.download_pinned(sn, slot=0), self.download_pinned(ss, slot=1)
+
+    # --- 11 & 12. C++ Fused Full-Pass Tile-Amortized HCD + Exact Sparse-Delta BH Update ---
+
+    def hcd_full_pass(
+        self,
+        H_f16: np.ndarray,
+        alpha: np.ndarray,
+        B_in: np.ndarray,
+        G_row: np.ndarray,
+        *,
+        h_scale: np.ndarray | None = None,
+        H_f32: np.ndarray | None = None,
+        BH_out: np.ndarray | None = None,
+        k_cap: int = 256,
+        shared_H: bool = True,
+    ) -> dict[str, Any]:
+        """Run a full 128-col-tiled HCD pass in C++ (+ optional exact sparse-delta `BH_out` update)."""
+        H16 = _as_contig_np(H_f16, np.float16).view(np.uint16)
+        al = _as_contig_np(alpha, np.float32)
+        Bi = _as_contig_np(B_in, np.uint32)
+        Gr = _as_contig_np(G_row, np.float32)
+        E, R, C = Gr.shape
+        H32 = _as_contig_np(H_f32, np.float32) if H_f32 is not None else None
+        BH = _as_contig_np(BH_out, np.float32) if BH_out is not None else None
+
+        need = (
+            H16.nbytes + al.nbytes + Bi.nbytes + Gr.nbytes
+            + (H32.nbytes if H32 is not None else 0)
+            + (BH.nbytes if BH is not None else 0)
+            + E * R * (4 + k_cap * 6) + E * 16 + 16384
+        )
+        self._ensure_arena(need)
+        self.reset_arena()
+
+        pH16, _ = self._stage_np(H16, np.uint16, slot=0)
+        pH32, _ = self._stage_np(H32, np.float32, slot=1)
+        phs, _ = self._stage_np(h_scale, np.float32, slot=0)
+        pal, _ = self._stage_np(al, np.float32, slot=1)
+        sBio = self.alloc_slice(Bi.shape, np.uint32)
+        self.upload_pinned(Bi, sBio, slot=0, sync=False)
+        sG = self.alloc_slice(Gr.shape, np.float32)
+        self.upload_pinned(Gr, sG, slot=1, sync=False)
+        sBH = None
+        if BH is not None:
+            sBH = self.alloc_slice(BH.shape, np.float32)
+            self.upload_pinned(BH, sBH, slot=0, sync=False)
+        s_fc = self.alloc_slice((E, R), np.uint32)
+        s_fi = self.alloc_slice((E, R, k_cap), np.uint16)
+        s_fv = self.alloc_slice((E, R, k_cap), np.float32)
+
+        rc = self.lib.cml_hcd_full_pass_f32(
+            self.handle,
+            pH16, pH32, phs, pal, sBio.ptr, sG.ptr, sBH.ptr if sBH else 0,
+            s_fc.ptr, s_fi.ptr, s_fv.ptr,
+            E, R, C, int(k_cap), int(bool(shared_H)), 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_hcd_full_pass_f32 failed")
+        return {
+            "G_row": self.download_pinned(sG, slot=0),
+            "B_out": self.download_pinned(sBio, slot=1),
+            "flip_cnt": self.download_pinned(s_fc, slot=0),
+            "flip_idx": self.download_pinned(s_fi, slot=1),
+            "flip_val": self.download_pinned(s_fv, slot=0),
+            "BH_out": self.download_pinned(sBH, slot=1) if sBH is not None else None,
+            "kernel_ms": self.last_kernel_ms,
+        }

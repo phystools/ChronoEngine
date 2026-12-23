@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phystools-chrono-engine"
+version = "0.1.0"
+description = "ChronoEngine — Bare-Metal Multi-Vendor Zero-Copy GPU Compute Core, Single-Pass ML/AI Kernels, ChronoVM Persistent Mega-Kernel, Chrono-ASM Pure-ISA Emitters & Lightweight Drop-In Runtime (CUDA, ROCm, Metal, Vulkan)"
+readme = "README.md"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "phystools" }]
+keywords = ["gpu", "cuda", "rocm", "hip", "metal", "vulkan", "rdna2", "ptx", "isa", "assembler", "ml-kernels", "zero-copy", "single-pass", "quantization", "megakernel"]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/phystools/ChronoEngine"
+Repository = "https://github.com/phystools/ChronoEngine"
+Simulator = "https://github.com/phystools/Chrono"
+
+[project.scripts]
+chrono-engine-build = "chrono_engine.build_cli:main"
+chrono-engine-bench = "benchmarks.bench_ml_ops:main"
+
+[tool.setuptools.packages.find]
+include = ["chrono_engine*", "benchmarks*"]
+
+[tool.setuptools.package-data]
+"chrono_engine" = ["native/*", "native/metal/*"]

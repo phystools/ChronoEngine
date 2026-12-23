@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+site/
+node_modules/
+.astro/
+.pytest_cache/
+.venv/
+.lake/
+
+# Compiled native binaries & GPU modules (built per target GPU)
+*.so
+*.dll
+*.dylib
+*.lib
+*.exp
+*.obj
+*.o
+*.fatbin
+*.ptx
+*.cubin
+*.hsaco
+*.air
+*.metallib
+
+# Checkpoints & scratch outputs
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.npz
+.DS_Store
+Thumbs.db

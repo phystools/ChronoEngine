@@ -1,0 +1,9 @@
+// chrono_engine_all.gpu — ChronoEngine Unified Single-Source GPU Compute Module
+// License: MITNC-1.0 (https://github.com/phystools/ChronoEngine)
+//
+// Compiles cleanly for NVIDIA CUDA (sm_75..sm_120) and AMD ROCm HIP (gfx1032..gfx950):
+//   1. `gpu_ml_ops.gpu` — 12 single-pass, zero-copy, minimal-R/W ML/AI compute kernels
+//   2. `gpu_vm.gpu`     — 1 single-launch persistent GPU bytecode mega-kernel (`ChronoVM`)
+
+#include "gpu_ml_ops.gpu"
+#include "gpu_vm.gpu"
