@@ -146,7 +146,7 @@ def find_rocm_llvm_tools() -> tuple[Path, Path]:
     lld_name = f"ld.lld{exe_suffix}"
 
     roots: list[Path] = []
-    for env_key in ("CHRONO_ROCM_CORE", "PINGTRACK_ROCM_CORE", "ROCM_PATH", "HIP_PATH"):
+    for env_key in ("CHRONO_ROCM_CORE", "ROCM_PATH", "HIP_PATH"):
         val = os.environ.get(env_key)
         if val:
             roots.append(Path(val))

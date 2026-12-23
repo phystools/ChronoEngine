@@ -38,16 +38,36 @@ class WddmSafetyReport:
     recommendation: str
     rocm_hip_loaded: bool = False
     safe_for_directml_dgpu: bool = True
+    device_id: int = 0
+    same_adapter_conflict: bool = False
 
 
-def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
+@dataclass(frozen=True)
+class WddmVramBudgetReport:
+    platform: str
+    requested_bytes: int
+    total_vram_bytes: int
+    free_vram_bytes: int
+    safe_budget_bytes: int
+    within_budget: bool
+    recommendation: str
+
+
+def check_wddm_directml_safety(
+    device_id: int = 0,
+    *,
+    active_dml_devices: Iterable[int] | None = None,
+    active_hip_devices: Iterable[int] | None = None,
+) -> WddmSafetyReport:
     """Bidirectionally detect DirectML <-> ROCm-HIP WDDM hazards in this Windows process.
 
     Mixing DirectML (`DirectML.dll` / `onnxruntime_providers_dml.dll`) and AMD ROCm HIP
-    (`amdhip64_6.dll`) on the same Windows AMD adapter (`device_id=0`) risks WDDM queue
-    starvation (`amdkmdag.sys` TDR). Isolating onto `device_id=1` (iGPU) or a separate
-    subprocess eliminates the hazard in both directions.
+    (`amdhip64_6.dll`) on the same Windows AMD adapter risks WDDM queue starvation
+    (`amdkmdag.sys` TDR). Isolating DirectML and ROCm onto distinct adapters (e.g.
+    `active_dml_devices={1}` on iGPU, `active_hip_devices={0}` on dGPU) or separate
+    subprocesses eliminates the hazard cleanly.
     """
+    dev_i = int(device_id)
     if sys.platform != "win32":
         return WddmSafetyReport(
             platform=sys.platform,
@@ -56,6 +76,8 @@ def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
             recommendation="Non-Windows platform; no WDDM DirectML/ROCm conflict.",
             rocm_hip_loaded=False,
             safe_for_directml_dgpu=True,
+            device_id=dev_i,
+            same_adapter_conflict=False,
         )
     k32 = ctypes.windll.kernel32
     k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
@@ -65,26 +87,40 @@ def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
         or k32.GetModuleHandleA(b"onnxruntime_providers_dml.dll")
     )
     hip_loaded = bool(k32.GetModuleHandleA(b"amdhip64_6.dll"))
-    on_dgpu0 = int(device_id) == 0
-    safe_rocm = not (dml_loaded and on_dgpu0)
-    safe_dml = not (hip_loaded and on_dgpu0)
-    if not safe_rocm and not safe_dml:
+
+    dml_devs = {int(d) for d in active_dml_devices} if active_dml_devices is not None else None
+    hip_devs = {int(d) for d in active_hip_devices} if active_hip_devices is not None else None
+
+    if dml_devs is not None:
+        dml_on_target = dev_i in dml_devs
+    else:
+        dml_on_target = dml_loaded and (dev_i == 0)
+
+    if hip_devs is not None:
+        hip_on_target = dev_i in hip_devs
+    else:
+        hip_on_target = hip_loaded and (dev_i == 0)
+
+    safe_rocm = not dml_on_target
+    safe_dml = not hip_on_target
+    conflict = (not safe_rocm) and (not safe_dml)
+    if conflict:
         rec = (
-            "Both DirectML and ROCm HIP (amdhip64_6.dll) are loaded in this process! "
-            "Do NOT submit both to device_id=0; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
+            f"Both DirectML and ROCm HIP (amdhip64_6.dll) target adapter device_id={dev_i}! "
+            "Route auxiliary work to a disjoint adapter (e.g. device_id=1 iGPU) or isolate in a subprocess."
         )
     elif not safe_rocm:
         rec = (
-            "DirectML is loaded in this process. Do NOT initialize ROCm HIP on device_id=0 "
-            "simultaneously; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
+            f"DirectML is active on adapter device_id={dev_i}. Do NOT submit ROCm HIP to device_id={dev_i} "
+            "simultaneously; route ROCm or DirectML to a disjoint adapter or subprocess."
         )
     elif not safe_dml:
         rec = (
-            "ROCm HIP (amdhip64_6.dll) is loaded in this process. Do NOT initialize DirectML on device_id=0 "
-            "simultaneously; route DirectML to device_id=1 (iGPU) or isolate in a subprocess."
+            f"ROCm HIP (amdhip64_6.dll) is active on adapter device_id={dev_i}. Do NOT submit DirectML to "
+            f"device_id={dev_i} simultaneously; route DirectML to a disjoint adapter or subprocess."
         )
     else:
-        rec = "Safe to run ROCm HIP and DirectML."
+        rec = f"Safe to run ROCm HIP and DirectML on device_id={dev_i} (no same-adapter WDDM overlap)."
     return WddmSafetyReport(
         platform="win32",
         directml_loaded=dml_loaded,
@@ -92,6 +128,102 @@ def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
         recommendation=rec,
         rocm_hip_loaded=hip_loaded,
         safe_for_directml_dgpu=safe_dml,
+        device_id=dev_i,
+        same_adapter_conflict=conflict,
+    )
+
+
+def safe_cuda_available(device_id: int = 0) -> bool:
+    """Safely probe PyTorch CUDA/ROCm availability without triggering WDDM DirectML/ROCm clashes.
+
+    On Windows, calling `torch.cuda.is_available()` after `DirectML.dll` is already active on
+    `device_id=0` in a ROCm-HIP process can starve WDDM queues. Returns False early if a
+    same-adapter DirectML conflict is detected; otherwise delegates lazily to PyTorch.
+    """
+    if sys.platform == "win32":
+        rep = check_wddm_directml_safety(device_id=device_id)
+        if rep.directml_loaded and not rep.safe_for_rocm_dgpu:
+            # Only block if ROCm HIP runtime is present (NVIDIA nvcuda.dll has separate WDDM driver)
+            k32 = ctypes.windll.kernel32
+            k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+            k32.GetModuleHandleA.restype = ctypes.c_void_p
+            if k32.GetModuleHandleA(b"amdhip64_6.dll") or not k32.GetModuleHandleA(b"nvcuda.dll"):
+                return False
+    try:
+        import torch  # noqa: PLC0415
+        return bool(torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def check_wddm_vram_budget(
+    requested_bytes: int,
+    *,
+    total_vram_bytes: int = 0,
+    free_vram_bytes: int = 0,
+    safety_fraction: float = 0.70,
+) -> WddmVramBudgetReport:
+    """Guard against Windows WDDM local-VRAM eviction cliffs (up to 16x PCIe slowdown!).
+
+    On Windows WDDM, allocations exceeding ~70% of currently free local VRAM silently spill into
+    shared host RAM over PCIe without raising OOM. Queries already-loaded `amdhip64_6.dll` or
+    `nvcuda.dll` (`hipMemGetInfo` / `cuMemGetInfo_v2`) with ZERO eager `torch` import and NEVER
+    touches `amdhip64_7.dll`.
+    """
+    req = max(0, int(requested_bytes))
+    tot = max(0, int(total_vram_bytes))
+    free = max(0, int(free_vram_bytes))
+    frac = min(max(float(safety_fraction), 0.10), 0.95)
+
+    if tot == 0 and free == 0 and sys.platform == "win32":
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
+        k32.GetModuleHandleA.restype = ctypes.c_void_p
+        if k32.GetModuleHandleA(b"amdhip64_6.dll"):
+            try:
+                hip = ctypes.CDLL("amdhip64_6.dll")
+                hip.hipMemGetInfo.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                hip.hipMemGetInfo.restype = ctypes.c_int
+                f_sz, t_sz = ctypes.c_size_t(0), ctypes.c_size_t(0)
+                if hip.hipMemGetInfo(ctypes.byref(f_sz), ctypes.byref(t_sz)) == 0:
+                    free, tot = int(f_sz.value), int(t_sz.value)
+            except OSError:
+                pass
+        elif k32.GetModuleHandleA(b"nvcuda.dll"):
+            try:
+                cu = ctypes.CDLL("nvcuda.dll")
+                cu.cuMemGetInfo_v2.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                cu.cuMemGetInfo_v2.restype = ctypes.c_int
+                f_sz, t_sz = ctypes.c_size_t(0), ctypes.c_size_t(0)
+                if cu.cuMemGetInfo_v2(ctypes.byref(f_sz), ctypes.byref(t_sz)) == 0:
+                    free, tot = int(f_sz.value), int(t_sz.value)
+            except OSError:
+                pass
+
+    base_avail = free if free > 0 else tot
+    safe_budget = int(base_avail * frac) if base_avail > 0 else 0
+    within = True if safe_budget == 0 else (req <= safe_budget)
+    if within:
+        rec = (
+            f"Allocation ({req / (1024**2):.1f} MiB) fits safely within WDDM local VRAM budget "
+            f"({safe_budget / (1024**2):.1f} MiB)."
+            if safe_budget > 0
+            else "VRAM telemetry unavailable; proceed with conservative chunking on WDDM."
+        )
+    else:
+        rec = (
+            f"WARNING: Requested {req / (1024**2):.1f} MiB exceeds WDDM safe local-VRAM budget "
+            f"({safe_budget / (1024**2):.1f} MiB = {frac*100:.0f}% of {base_avail / (1024**2):.1f} MiB free). "
+            "Reduce batch/chunk size or stream via ChronoFlatArena to prevent 16x PCIe eviction cliff."
+        )
+    return WddmVramBudgetReport(
+        platform=sys.platform,
+        requested_bytes=req,
+        total_vram_bytes=tot,
+        free_vram_bytes=free,
+        safe_budget_bytes=safe_budget,
+        within_budget=within,
+        recommendation=rec,
     )
 
 

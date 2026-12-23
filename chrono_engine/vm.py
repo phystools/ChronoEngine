@@ -698,6 +698,15 @@ class ChronoVM:
         if hasattr(L, "cvm_get_backend_info"):
             L.cvm_get_backend_info.argtypes = [c_void_p, c_char_p, c_int]
             L.cvm_get_backend_info.restype = c_int
+        if hasattr(L, "cvm_set_stream"):
+            L.cvm_set_stream.argtypes = [c_void_p, c_uint64]
+            L.cvm_set_stream.restype = c_int
+        if hasattr(L, "cvm_reset_stream"):
+            L.cvm_reset_stream.argtypes = [c_void_p]
+            L.cvm_reset_stream.restype = c_int
+        if hasattr(L, "cvm_get_stream"):
+            L.cvm_get_stream.argtypes = [c_void_p]
+            L.cvm_get_stream.restype = c_uint64
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -732,6 +741,26 @@ class ChronoVM:
         if hasattr(self.lib, "cvm_sync"):
             if self.lib.cvm_sync(self.handle) != 0:
                 raise RuntimeError("ChronoVM sync failed")
+
+    def set_stream(self, ext_stream: int = 0) -> None:
+        """Bind an external CUDA/HIP stream (`ext_stream == 0` binds default stream `0`); call `reset_stream()` to restore."""
+        if not hasattr(self.lib, "cvm_set_stream"):
+            raise RuntimeError("cvm_set_stream not exported by chrono_engine_host")
+        if self.lib.cvm_set_stream(self.handle, int(ext_stream)) != 0:
+            raise RuntimeError("cvm_set_stream failed")
+
+    def reset_stream(self) -> None:
+        """Restore ChronoVM's owned non-blocking GPU stream."""
+        if not hasattr(self.lib, "cvm_reset_stream"):
+            raise RuntimeError("cvm_reset_stream not exported by chrono_engine_host")
+        if self.lib.cvm_reset_stream(self.handle) != 0:
+            raise RuntimeError("cvm_reset_stream failed")
+
+    def get_stream(self) -> int:
+        """Return the currently bound raw CUDA/HIP stream pointer (`0` when bound to default stream)."""
+        if not hasattr(self.lib, "cvm_get_stream"):
+            raise RuntimeError("cvm_get_stream not exported by chrono_engine_host")
+        return int(self.lib.cvm_get_stream(self.handle))
 
     # --- Arena Management ---
 

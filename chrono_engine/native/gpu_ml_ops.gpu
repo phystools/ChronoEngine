@@ -71,8 +71,11 @@ GPU_DEVICE float cml_apply_act_bwd(float x, uint32_t mode) {
 } // namespace
 
 // ----------------------------------------------------------------------------
-// 1. Single-Pass Fused Residual Add + RMSNorm (register-cached for D <= 1024)
-//    Grid: (M, 1, 1), Block: (256, 1, 1)
+// 1. Single-Pass Fused Residual Add + RMSNorm
+//    - D <= 128:  8 rows/CTA (1 Wave32/row), register-cached, ZERO SMEM barriers!
+//                 Grid: (ceil(M / 8), 1, 1), Block: (256, 1, 1)
+//    - D <= 1024: 1 row/CTA, register-cached; Grid: (M, 1, 1), Block: (256, 1, 1)
+//    - D > 1024:  1 row/CTA, Kahan streaming; Grid: (M, 1, 1), Block: (256, 1, 1)
 // ----------------------------------------------------------------------------
 GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_rmsnorm_f32(
     const float* GPU_RESTRICT x,
@@ -84,9 +87,41 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_rmsnorm_f32(
     uint32_t D,
     float    eps)
 {
-    const uint32_t row = blockIdx.x;
-    if (row >= M || D == 0u) return;
+    if (D == 0u) return;
     const uint32_t tid = threadIdx.x;
+
+    if (D <= 128u) {
+        const uint32_t lane32 = tid & 31u;
+        const uint32_t row = blockIdx.x * 8u + (tid >> 5);
+        if (row >= M) return;
+        const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
+        float reg[4];
+        float sq_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t col = lane32 + k * 32u;
+            if (col < D) {
+                float h = x[base + col] + (res ? res[base + col] : 0.0f);
+                reg[k] = h;
+                if (out_res) out_res[base + col] = h;
+                sq_sum = GPU_FMAF(h, h, sq_sum);
+            }
+        }
+        float total_sq = cml_subwarp32_sum(sq_sum);
+        float inv_rms = GPU_RSQRTF(total_sq / static_cast<float>(D) + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t col = lane32 + k * 32u;
+            if (col < D) {
+                float w = weight ? weight[col] : 1.0f;
+                out_y[base + col] = reg[k] * inv_rms * w;
+            }
+        }
+        return;
+    }
+
+    const uint32_t row = blockIdx.x;
+    if (row >= M) return;
     const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
 
     GPU_SHARED float smem[8];
@@ -134,8 +169,11 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_rmsnorm_f32(
 }
 
 // ----------------------------------------------------------------------------
-// 2. Single-Pass Fused Residual Add + LayerNorm (register-cached for D <= 1024)
-//    Grid: (M, 1, 1), Block: (256, 1, 1)
+// 2. Single-Pass Fused Residual Add + LayerNorm
+//    - D <= 128:  8 rows/CTA (1 Wave32/row), register-cached, ZERO SMEM barriers!
+//                 Grid: (ceil(M / 8), 1, 1), Block: (256, 1, 1)
+//    - D <= 1024: 1 row/CTA, register-cached; Grid: (M, 1, 1), Block: (256, 1, 1)
+//    - D > 1024:  1 row/CTA, Kahan streaming; Grid: (M, 1, 1), Block: (256, 1, 1)
 // ----------------------------------------------------------------------------
 GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_layernorm_f32(
     const float* GPU_RESTRICT x,
@@ -148,11 +186,54 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_layernorm_f32(
     uint32_t D,
     float    eps)
 {
-    const uint32_t row = blockIdx.x;
-    if (row >= M || D == 0u) return;
+    if (D == 0u) return;
     const uint32_t tid = threadIdx.x;
-    const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
     const float inv_d = 1.0f / static_cast<float>(D);
+
+    if (D <= 128u) {
+        const uint32_t lane32 = tid & 31u;
+        const uint32_t row = blockIdx.x * 8u + (tid >> 5);
+        if (row >= M) return;
+        const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
+        float reg[4];
+        float s1 = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t col = lane32 + k * 32u;
+            if (col < D) {
+                float h = x[base + col] + (res ? res[base + col] : 0.0f);
+                reg[k] = h;
+                if (out_res) out_res[base + col] = h;
+                s1 += h;
+            }
+        }
+        float mean = cml_subwarp32_sum(s1) * inv_d;
+        float s2 = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t col = lane32 + k * 32u;
+            if (col < D) {
+                float d = reg[k] - mean;
+                reg[k] = d;
+                s2 = GPU_FMAF(d, d, s2);
+            }
+        }
+        float inv_std = GPU_RSQRTF(cml_subwarp32_sum(s2) * inv_d + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t col = lane32 + k * 32u;
+            if (col < D) {
+                float g = gamma ? gamma[col] : 1.0f;
+                float b = beta  ? beta[col]  : 0.0f;
+                out_y[base + col] = GPU_FMAF(reg[k] * inv_std, g, b);
+            }
+        }
+        return;
+    }
+
+    const uint32_t row = blockIdx.x;
+    if (row >= M) return;
+    const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
 
     GPU_SHARED float smem[8];
 
@@ -264,7 +345,8 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_bias_act_bwd_f32(
 // 5. Single-Pass Fused Depthwise Conv1D + Optional Residual + LayerNorm
 //    x[B, T, C], weight[C, K], conv_bias[C], ln_gamma[C], ln_beta[C], out_y[B, T, C]
 //    flags: bit 0 = causal (1) vs centered (0), bit 1 = add residual x[b, t, c]
-//    Grid: (B * T, 1, 1), Block: (256, 1, 1)
+//    - C <= 128:  8 rows/CTA (1 Wave32/row), ZERO SMEM barriers! Grid: (ceil(B*T/8), 1, 1)
+//    - C >  128:  1 row/CTA; Grid: (B * T, 1, 1), Block: (256, 1, 1)
 // ----------------------------------------------------------------------------
 GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_fused_dwconv1d_ln_f32(
     const float* GPU_RESTRICT x,
@@ -280,17 +362,72 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_fused_dwconv1d_ln_f32(
     uint32_t flags,
     float    eps)
 {
-    const uint32_t bt = blockIdx.x;
-    if (bt >= B * T || T == 0u || C == 0u || K == 0u) return;
-    const uint32_t b = bt / T;
-    const uint32_t t = bt - b * T;
+    if (B == 0u || T == 0u || C == 0u || K == 0u) return;
     const uint32_t tid = threadIdx.x;
     const bool causal = (flags & 1u) != 0u;
     const bool add_res = (flags & 2u) != 0u;
     const int32_t t_offset = causal ? (1 - static_cast<int32_t>(K)) : (-static_cast<int32_t>(K >> 1));
+    const float inv_c = 1.0f / static_cast<float>(C);
+    const uint32_t total_bt = B * T;
+
+    if (C <= 128u) {
+        const uint32_t lane32 = tid & 31u;
+        const uint32_t bt = blockIdx.x * 8u + (tid >> 5);
+        if (bt >= total_bt) return;
+        const uint32_t b = bt / T;
+        const uint32_t t = bt - b * T;
+        const uint64_t seq_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(T) * static_cast<uint64_t>(C);
+        const uint64_t out_base = seq_base + static_cast<uint64_t>(t) * static_cast<uint64_t>(C);
+        float reg[4];
+        float s1 = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint32_t c = lane32 + j * 32u;
+            if (c < C) {
+                float acc = conv_bias ? conv_bias[c] : 0.0f;
+                const uint64_t w_base = static_cast<uint64_t>(c) * static_cast<uint64_t>(K);
+                for (uint32_t k = 0u; k < K; ++k) {
+                    int32_t ts = static_cast<int32_t>(t) + t_offset + static_cast<int32_t>(k);
+                    if (ts >= 0 && ts < static_cast<int32_t>(T)) {
+                        float xv = x[seq_base + static_cast<uint64_t>(ts) * static_cast<uint64_t>(C) + c];
+                        acc = GPU_FMAF(xv, weight[w_base + k], acc);
+                    }
+                }
+                if (add_res) acc += x[out_base + c];
+                reg[j] = acc;
+                s1 += acc;
+            }
+        }
+        float mean = cml_subwarp32_sum(s1) * inv_c;
+        float s2 = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint32_t c = lane32 + j * 32u;
+            if (c < C) {
+                float d = reg[j] - mean;
+                reg[j] = d;
+                s2 = GPU_FMAF(d, d, s2);
+            }
+        }
+        float inv_std = GPU_RSQRTF(cml_subwarp32_sum(s2) * inv_c + eps);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint32_t c = lane32 + j * 32u;
+            if (c < C) {
+                float g = ln_gamma ? ln_gamma[c] : 1.0f;
+                float bb = ln_beta ? ln_beta[c] : 0.0f;
+                out_y[out_base + c] = GPU_FMAF(reg[j] * inv_std, g, bb);
+            }
+        }
+        return;
+    }
+
+    const uint32_t bt = blockIdx.x;
+    if (bt >= total_bt) return;
+    const uint32_t b = bt / T;
+    const uint32_t t = bt - b * T;
     const uint64_t seq_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(T) * static_cast<uint64_t>(C);
     const uint64_t out_base = seq_base + static_cast<uint64_t>(t) * static_cast<uint64_t>(C);
-    const float inv_c = 1.0f / static_cast<float>(C);
 
     GPU_SHARED float smem[8];
 
@@ -1146,4 +1283,474 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_unpack_bitplane_fwht64_bf16(
                             + static_cast<uint64_t>(lane32) * 2ull;
     out_bf16[out_base]        = gpu_f32_to_bf16_rne(a);
     out_bf16[out_base + 1ull] = gpu_f32_to_bf16_rne(b);
+}
+
+// ----------------------------------------------------------------------------
+// 17. Stateful O(1)-Streaming / Chunked-BPTT Parallel Associative Linear Scan
+//     Computes h[t] = a[t] * h[t-1] + b[t], h[-1] = h_init ? h_init[b,d] : 0,
+//     and writes optional h_final[b,d] = h[T-1].
+//     - T == 1: 100% coalesced 256-thread/CTA O(1) single-step update (both layouts!)
+//     - layout == 0 ([B, D, T], T > 1): 8 Wave32s/CTA, Grid: (ceil(B*D/8), 1, 1)
+//     - layout == 1 ([B, T, D], T > 1): 256 ch/CTA,    Grid: (ceil(B*D/256), 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_stateful_f32(
+    const float* GPU_RESTRICT a_in,
+    const float* GPU_RESTRICT b_in,
+    const float* GPU_RESTRICT h_init,
+    float*       GPU_RESTRICT out_h,
+    float*       GPU_RESTRICT h_final,
+    uint32_t B_batch,
+    uint32_t D,
+    uint32_t T,
+    uint32_t layout)
+{
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    if (total_ch == 0ull || T == 0u) return;
+
+    if (T == 1u) {
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+        if (ch >= total_ch) return;
+        const float h0 = h_init ? h_init[ch] : 0.0f;
+        const float ht = GPU_FMAF(a_in[ch], h0, b_in[ch]);
+        if (out_h) out_h[ch] = ht;
+        if (h_final) h_final[ch] = ht;
+        return;
+    }
+
+    if (layout == 0u) {
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane32 = tid & 31u;
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 8ull + static_cast<uint64_t>(tid >> 5);
+        if (ch >= total_ch) return;
+
+        const uint64_t base = ch * static_cast<uint64_t>(T);
+        float h_carry = h_init ? h_init[ch] : 0.0f;
+        for (uint32_t t0 = 0u; t0 < T; t0 += 32u) {
+            const uint32_t t = t0 + lane32;
+            const bool valid = (t < T);
+            float av = valid ? a_in[base + t] : 1.0f;
+            float bv = valid ? b_in[base + t] : 0.0f;
+            #pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const float ap = GPU_SHFL_UP32(av, off);
+                const float bp = GPU_SHFL_UP32(bv, off);
+                if (lane32 >= off) {
+                    bv = GPU_FMAF(av, bp, bv);
+                    av = av * ap;
+                }
+            }
+            const float ht = GPU_FMAF(av, h_carry, bv);
+            if (valid && out_h) out_h[base + t] = ht;
+            h_carry = GPU_SHFL_IDX32(ht, 31u);
+        }
+        if (h_final && lane32 == 0u) {
+            h_final[ch] = h_carry;
+        }
+    } else {
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+        if (ch >= total_ch) return;
+        const uint64_t b_idx = ch / static_cast<uint64_t>(D);
+        const uint64_t d_idx = ch - b_idx * static_cast<uint64_t>(D);
+        const uint64_t stride = static_cast<uint64_t>(D);
+        uint64_t off = b_idx * static_cast<uint64_t>(T) * stride + d_idx;
+        float h = h_init ? h_init[ch] : 0.0f;
+        for (uint32_t t = 0u; t < T; ++t) {
+            h = GPU_FMAF(a_in[off], h, b_in[off]);
+            if (out_h) out_h[off] = h;
+            off += stride;
+        }
+        if (h_final) h_final[ch] = h;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 18. Multi-CTA O(log T) Long-Context Associative Scan — Pass 1 (Chunk Reduce)
+//     Chunk size = 1024 (8 Wave32s x 128 steps per 256-thread CTA).
+//     Writes exact chunk affine summary (chunk_a[ch, c], chunk_b[ch, c]),
+//     and optional local chunk prefix into out_h (pass nullptr to skip DRAM write!).
+//     Grid: (B_batch * D * num_chunks, 1, 1), Block: (256, 1, 1), 64 B LDS.
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_chunk_reduce_f32(
+    const float* GPU_RESTRICT a_in,
+    const float* GPU_RESTRICT b_in,
+    float*       GPU_RESTRICT out_h,
+    float*       GPU_RESTRICT chunk_a,
+    float*       GPU_RESTRICT chunk_b,
+    uint32_t B_batch,
+    uint32_t D,
+    uint32_t T,
+    uint32_t num_chunks)
+{
+    if (num_chunks == 0u || T == 0u) return;
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    const uint64_t blk_id = static_cast<uint64_t>(blockIdx.x);
+    const uint64_t ch = blk_id / static_cast<uint64_t>(num_chunks);
+    if (ch >= total_ch) return;
+    const uint32_t chunk_id = static_cast<uint32_t>(blk_id - ch * static_cast<uint64_t>(num_chunks));
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32 = tid >> 5;
+    const uint64_t ch_base = ch * static_cast<uint64_t>(T);
+    const uint32_t sub_start = chunk_id * 1024u + wid32 * 128u;
+
+    GPU_SHARED float s_a[8];
+    GPU_SHARED float s_b[8];
+
+    float loc_a[4];
+    float loc_b[4];
+    float sub_a = 1.0f;
+    float sub_b = 0.0f;
+
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t t = sub_start + s * 32u + lane32;
+        const bool valid = (t < T);
+        float av = valid ? a_in[ch_base + t] : 1.0f;
+        float bv = valid ? b_in[ch_base + t] : 0.0f;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            const float ap = GPU_SHFL_UP32(av, off);
+            const float bp = GPU_SHFL_UP32(bv, off);
+            if (lane32 >= off) {
+                bv = GPU_FMAF(av, bp, bv);
+                av = av * ap;
+            }
+        }
+        const float cb = GPU_FMAF(av, sub_b, bv);
+        const float ca = av * sub_a;
+        loc_a[s] = ca;
+        loc_b[s] = cb;
+        sub_a = GPU_SHFL_IDX32(ca, 31u);
+        sub_b = GPU_SHFL_IDX32(cb, 31u);
+    }
+
+    if (lane32 == 31u) {
+        s_a[wid32] = sub_a;
+        s_b[wid32] = sub_b;
+    }
+    GPU_LDS_BARRIER();
+
+    if (wid32 == 0u) {
+        float wa = (lane32 < 8u) ? s_a[lane32] : 1.0f;
+        float wb = (lane32 < 8u) ? s_b[lane32] : 0.0f;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+            const float ap = GPU_SHFL_UP32(wa, off);
+            const float bp = GPU_SHFL_UP32(wb, off);
+            if (lane32 >= off) {
+                wb = GPU_FMAF(wa, bp, wb);
+                wa = wa * ap;
+            }
+        }
+        if (lane32 < 8u) {
+            s_a[lane32] = wa;
+            s_b[lane32] = wb;
+        }
+        if (lane32 == 7u) {
+            const uint64_t out_idx = ch * static_cast<uint64_t>(num_chunks) + static_cast<uint64_t>(chunk_id);
+            chunk_a[out_idx] = wa;
+            chunk_b[out_idx] = wb;
+        }
+    }
+
+    if (out_h) {
+        GPU_LDS_BARRIER();
+        const float h_in_sub = (wid32 == 0u) ? 0.0f : s_b[wid32 - 1u];
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t t = sub_start + s * 32u + lane32;
+            if (t < T) {
+                out_h[ch_base + t] = GPU_FMAF(loc_a[s], h_in_sub, loc_b[s]);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 19. Multi-CTA O(log T) Long-Context Associative Scan — Pass 2 (Chunk Apply)
+//     Takes inclusive chunk end-states chunk_carry[B, D, num_chunks] (computed by
+//     chrono_ml_linear_scan_stateful_f32 on chunk_a, chunk_b, h_init) and writes
+//     exact final out_h[B, D, T] + optional h_final[B, D] in 100% parallel!
+//     Grid: (B_batch * D * num_chunks, 1, 1), Block: (256, 1, 1), 64 B LDS.
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_chunk_apply_f32(
+    const float* GPU_RESTRICT a_in,
+    const float* GPU_RESTRICT b_in,
+    const float* GPU_RESTRICT h_init,
+    const float* GPU_RESTRICT chunk_carry,
+    float*       GPU_RESTRICT out_h,
+    float*       GPU_RESTRICT h_final,
+    uint32_t B_batch,
+    uint32_t D,
+    uint32_t T,
+    uint32_t num_chunks)
+{
+    if (num_chunks == 0u || T == 0u) return;
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    const uint64_t blk_id = static_cast<uint64_t>(blockIdx.x);
+    const uint64_t ch = blk_id / static_cast<uint64_t>(num_chunks);
+    if (ch >= total_ch) return;
+    const uint32_t chunk_id = static_cast<uint32_t>(blk_id - ch * static_cast<uint64_t>(num_chunks));
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32 = tid >> 5;
+    const uint64_t ch_base = ch * static_cast<uint64_t>(T);
+    const uint32_t sub_start = chunk_id * 1024u + wid32 * 128u;
+
+    GPU_SHARED float s_a[8];
+    GPU_SHARED float s_b[8];
+
+    float loc_a[4];
+    float loc_b[4];
+    float sub_a = 1.0f;
+    float sub_b = 0.0f;
+
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t t = sub_start + s * 32u + lane32;
+        const bool valid = (t < T);
+        float av = valid ? a_in[ch_base + t] : 1.0f;
+        float bv = valid ? b_in[ch_base + t] : 0.0f;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            const float ap = GPU_SHFL_UP32(av, off);
+            const float bp = GPU_SHFL_UP32(bv, off);
+            if (lane32 >= off) {
+                bv = GPU_FMAF(av, bp, bv);
+                av = av * ap;
+            }
+        }
+        const float cb = GPU_FMAF(av, sub_b, bv);
+        const float ca = av * sub_a;
+        loc_a[s] = ca;
+        loc_b[s] = cb;
+        sub_a = GPU_SHFL_IDX32(ca, 31u);
+        sub_b = GPU_SHFL_IDX32(cb, 31u);
+    }
+
+    if (lane32 == 31u) {
+        s_a[wid32] = sub_a;
+        s_b[wid32] = sub_b;
+    }
+    GPU_LDS_BARRIER();
+
+    if (wid32 == 0u) {
+        float wa = (lane32 < 8u) ? s_a[lane32] : 1.0f;
+        float wb = (lane32 < 8u) ? s_b[lane32] : 0.0f;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+            const float ap = GPU_SHFL_UP32(wa, off);
+            const float bp = GPU_SHFL_UP32(wb, off);
+            if (lane32 >= off) {
+                wb = GPU_FMAF(wa, bp, wb);
+                wa = wa * ap;
+            }
+        }
+        const float h_chunk_start = (chunk_id == 0u)
+            ? (h_init ? h_init[ch] : 0.0f)
+            : chunk_carry[ch * static_cast<uint64_t>(num_chunks) + static_cast<uint64_t>(chunk_id - 1u)];
+        const float h_sub_end = GPU_FMAF(wa, h_chunk_start, wb);
+        if (lane32 < 8u) {
+            s_b[lane32] = h_sub_end;
+        }
+        if (lane32 == 0u) {
+            s_a[0] = h_chunk_start;
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    if (out_h) {
+        const float h_in_sub = (wid32 == 0u) ? s_a[0] : s_b[wid32 - 1u];
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t t = sub_start + s * 32u + lane32;
+            if (t < T) {
+                out_h[ch_base + t] = GPU_FMAF(loc_a[s], h_in_sub, loc_b[s]);
+            }
+        }
+    }
+    if (h_final && (chunk_id + 1u == num_chunks) && tid == 0u) {
+        h_final[ch] = s_b[7];
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 20. Native O(N + K) GPU Counting-Radix Histogram (LDS-Privatized, 1 KB LDS)
+//     Grid: (min(ceil(N / 1024), 512), 1, 1), Block: (256, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_radix_hist_u32(
+    const uint32_t* GPU_RESTRICT keys,
+    uint32_t*       GPU_RESTRICT counts,
+    uint32_t N,
+    uint32_t num_buckets,
+    uint32_t shift,
+    uint32_t mask)
+{
+    if (!keys || !counts || num_buckets == 0u || num_buckets > 256u) return;
+    const uint32_t tid = threadIdx.x;
+    GPU_SHARED uint32_t s_hist[256];
+    s_hist[tid] = 0u;
+    GPU_LDS_BARRIER();
+
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256ull;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(tid);
+         i < static_cast<uint64_t>(N);
+         i += stride)
+    {
+        const uint32_t b = (keys[i] >> shift) & mask;
+        if (b < num_buckets) {
+            GPU_ATOMIC_ADD(&s_hist[b], 1u);
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    if (tid < num_buckets) {
+        const uint32_t c = s_hist[tid];
+        if (c != 0u) {
+            GPU_ATOMIC_ADD(&counts[tid], c);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 21. Native O(log N) Blelloch Work-Efficient Exclusive Prefix Scan (N <= 1024)
+//     Single CTA, 512 threads, 4 KB LDS, in-place safe (in_vals == out_prefix ok).
+//     Grid: (1, 1, 1), Block: (512, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(512) void chrono_ml_prefix_scan_u32(
+    const uint32_t* GPU_RESTRICT in_vals,
+    uint32_t*       GPU_RESTRICT out_prefix,
+    uint32_t*       GPU_RESTRICT out_total,
+    uint32_t N)
+{
+    const uint32_t tid = threadIdx.x;
+    GPU_SHARED uint32_t s_data[1024];
+
+    const uint32_t i0 = tid;
+    const uint32_t i1 = tid + 512u;
+    s_data[i0] = (in_vals && i0 < N) ? in_vals[i0] : 0u;
+    s_data[i1] = (in_vals && i1 < N) ? in_vals[i1] : 0u;
+
+    uint32_t offset = 1u;
+    for (uint32_t d = 512u; d > 0u; d >>= 1u) {
+        GPU_LDS_BARRIER();
+        if (tid < d) {
+            const uint32_t ai = offset * (2u * tid + 1u) - 1u;
+            const uint32_t bi = offset * (2u * tid + 2u) - 1u;
+            s_data[bi] += s_data[ai];
+        }
+        offset <<= 1u;
+    }
+
+    if (tid == 0u) {
+        if (out_total) out_total[0] = s_data[1023u];
+        s_data[1023u] = 0u;
+    }
+
+    for (uint32_t d = 1u; d < 1024u; d <<= 1u) {
+        offset >>= 1u;
+        GPU_LDS_BARRIER();
+        if (tid < d) {
+            const uint32_t ai = offset * (2u * tid + 1u) - 1u;
+            const uint32_t bi = offset * (2u * tid + 2u) - 1u;
+            const uint32_t t = s_data[ai];
+            s_data[ai] = s_data[bi];
+            s_data[bi] += t;
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    if (out_prefix) {
+        if (i0 < N) out_prefix[i0] = s_data[i0];
+        if (i1 < N) out_prefix[i1] = s_data[i1];
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 22. Native O(N + K) GPU Counting-Radix Scatter (supports nullable vals)
+//     Grid: (ceil(N / 256), 1, 1), Block: (256, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_radix_scatter_u32(
+    const uint32_t* GPU_RESTRICT keys_in,
+    const uint32_t* GPU_RESTRICT vals_in,
+    uint32_t*       GPU_RESTRICT bucket_cursors,
+    uint32_t*       GPU_RESTRICT keys_out,
+    uint32_t*       GPU_RESTRICT vals_out,
+    uint32_t N,
+    uint32_t shift,
+    uint32_t mask)
+{
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    if (i >= static_cast<uint64_t>(N)) return;
+    const uint32_t k = keys_in[i];
+    const uint32_t b = (k >> shift) & mask;
+    const uint32_t pos = GPU_ATOMIC_ADD(&bucket_cursors[b], 1u);
+    keys_out[pos] = k;
+    if (vals_in && vals_out) {
+        vals_out[pos] = vals_in[i];
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 23. Zero-Dependency Coalesced Wave32 Register-Input GEMV (+ Bias + Fused Act)
+//     Y[M, N] = act(X[M, K] @ W[N, K]^T + bias[N])
+//     act_mode: 0=GELU, 1=SiLU, 2=SafeSoftplus, 3=ReLU, 4=ELU, 0xFFFFFFFF=linear
+//     1 Wave32 per (m, n) output (8 outputs / 256-thread CTA), 128-bit float4 loads.
+//     Grid: (ceil(N / 8), min(M, 65535), 1), Block: (256, 1, 1), 0 B LDS, 0 B spills!
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_wave32_gemv_f32(
+    const float* GPU_RESTRICT X,
+    const float* GPU_RESTRICT W,
+    const float* GPU_RESTRICT bias,
+    float*       GPU_RESTRICT Y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t act_mode)
+{
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t n = blockIdx.x * 8u + (tid >> 5);
+    if (n >= N) return;
+
+    const float* w_row = W + static_cast<uint64_t>(n) * static_cast<uint64_t>(K);
+    const uint32_t k4 = K >> 2;
+    const uint32_t tail_start = k4 << 2;
+    const bool w_aligned16 = (k4 > 0u) && ((reinterpret_cast<uint64_t>(w_row) & 15ull) == 0ull);
+    const float b_val = bias ? bias[n] : 0.0f;
+
+    for (uint32_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const float* x_row = X + static_cast<uint64_t>(m) * static_cast<uint64_t>(K);
+        float acc = 0.0f;
+        if (w_aligned16 && ((reinterpret_cast<uint64_t>(x_row) & 15ull) == 0ull)) {
+            const float4* x4 = reinterpret_cast<const float4*>(x_row);
+            const float4* w4 = reinterpret_cast<const float4*>(w_row);
+            for (uint32_t i = lane32; i < k4; i += 32u) {
+                const float4 xv = x4[i];
+                const float4 wv = w4[i];
+                acc = GPU_FMAF(xv.x, wv.x, acc);
+                acc = GPU_FMAF(xv.y, wv.y, acc);
+                acc = GPU_FMAF(xv.z, wv.z, acc);
+                acc = GPU_FMAF(xv.w, wv.w, acc);
+            }
+            if (tail_start + lane32 < K) {
+                acc = GPU_FMAF(x_row[tail_start + lane32], w_row[tail_start + lane32], acc);
+            }
+        } else {
+            for (uint32_t k = lane32; k < K; k += 32u) {
+                acc = GPU_FMAF(x_row[k], w_row[k], acc);
+            }
+        }
+
+        const float sum = cml_subwarp32_sum(acc);
+        if (lane32 == 0u) {
+            float val = sum + b_val;
+            if (act_mode != 0xFFFFFFFFu) {
+                val = cml_apply_act(val, act_mode);
+            }
+            Y[static_cast<uint64_t>(m) * static_cast<uint64_t>(N) + static_cast<uint64_t>(n)] = val;
+        }
+    }
 }

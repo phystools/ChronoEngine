@@ -393,6 +393,8 @@ class ChronoMLOps:
         L.cml_sync.restype = c_int
         L.cml_set_stream.argtypes = [c_void_p, c_uint64]
         L.cml_set_stream.restype = c_int
+        L.cml_reset_stream.argtypes = [c_void_p]
+        L.cml_reset_stream.restype = c_int
         L.cml_get_stream.argtypes = [c_void_p]
         L.cml_get_stream.restype = c_uint64
         L.cml_last_kernel_ms.argtypes = [c_void_p]
@@ -490,6 +492,38 @@ class ChronoMLOps:
             c_uint32, c_uint32, c_uint32, c_uint32, c_int,
         ]
         L.cml_unpack_bitplane_fwht64_bf16.restype = c_int
+        L.cml_linear_scan_stateful_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int, c_int,
+        ]
+        L.cml_linear_scan_stateful_f32.restype = c_int
+        L.cml_linear_scan_multicta_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_linear_scan_multicta_f32.restype = c_int
+        L.cml_radix_hist_u32.argtypes = [
+            c_void_p, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int, c_int,
+        ]
+        L.cml_radix_hist_u32.restype = c_int
+        L.cml_prefix_scan_u32.argtypes = [c_void_p, c_uint64, c_uint64, c_uint64, c_uint32, c_int]
+        L.cml_prefix_scan_u32.restype = c_int
+        L.cml_radix_scatter_u32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_radix_scatter_u32.restype = c_int
+        L.cml_radix_bucket_u32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_radix_bucket_u32.restype = c_int
+        L.cml_wave32_gemv_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_wave32_gemv_f32.restype = c_int
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -506,12 +540,17 @@ class ChronoMLOps:
         self.close()
 
     def set_stream(self, ext_stream: int = 0) -> None:
-        """Bind an external CUDA/HIP stream (e.g. `torch.cuda.current_stream().cuda_stream`), or `0` to restore."""
+        """Bind an external CUDA/HIP stream (`ext_stream == 0` binds default stream `0`); call `reset_stream()` to restore."""
         if self.lib.cml_set_stream(self.handle, int(ext_stream)) != 0:
             raise RuntimeError("cml_set_stream failed")
 
+    def reset_stream(self) -> None:
+        """Restore ChronoMLOps's owned non-blocking GPU stream."""
+        if self.lib.cml_reset_stream(self.handle) != 0:
+            raise RuntimeError("cml_reset_stream failed")
+
     def get_stream(self) -> int:
-        """Return the currently bound raw CUDA/HIP stream pointer."""
+        """Return the currently bound raw CUDA/HIP stream pointer (`0` when bound to default stream)."""
         return int(self.lib.cml_get_stream(self.handle))
 
     @property
@@ -1257,6 +1296,295 @@ class ChronoMLOps:
             raise RuntimeError("cml_unpack_bitplane_fwht64_bf16 failed")
         return self.download_pinned(so, slot=0)
 
+    # --- 17..19. Stateful O(1)-Streaming + 2-Pass Multi-CTA O(log T) Associative Linear Scan ---
+
+    def linear_scan_stateful(
+        self,
+        a: Any,
+        b: Any,
+        h_init: Any = None,
+        *,
+        return_final: bool = False,
+        channel_first: bool = True,
+        multi_cta: bool | None = None,
+        sync: bool = True,
+    ) -> Any:
+        """Stateful O(1)-streaming (`T=1`) & O(log T) multi-CTA associative scan:
+        `h[t] = a[t] * h[t-1] + b[t]`, `h[-1] = h_init` (default 0).
+
+        Args:
+            a, b: shape `(B, D, T)` if `channel_first=True`, else `(B, T, D)`.
+            h_init: optional initial state of shape `(B, D)`.
+            return_final: if True, returns `(out_h, h_final)` where `h_final` has shape `(B, D)`.
+            multi_cta: `None` (auto), `True` (force 2-pass multi-CTA when `channel_first`),
+                       or `False` (force single-pass).
+        """
+        layout = 0 if channel_first else 1
+        mc_mode = 0 if multi_cta is None else (1 if multi_cta else -1)
+        if _is_torch_gpu_tensor(a) and _is_torch_gpu_tensor(b):
+            import torch
+            ac = a.contiguous()
+            bc = b.contiguous()
+            hi = h_init.contiguous() if h_init is not None else None
+            if channel_first:
+                B_b, D_b, T_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            else:
+                B_b, T_b, D_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            out = torch.empty_like(ac)
+            hf = torch.empty((B_b, D_b), device=ac.device, dtype=ac.dtype) if return_final else None
+            rc = self.lib.cml_linear_scan_stateful_f32(
+                self.handle,
+                int(ac.data_ptr()),
+                int(bc.data_ptr()),
+                int(hi.data_ptr()) if hi is not None else 0,
+                int(out.data_ptr()),
+                int(hf.data_ptr()) if hf is not None else 0,
+                B_b, D_b, T_b, layout, mc_mode, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_linear_scan_stateful_f32 failed")
+            return (out, hf) if return_final else out
+
+        aa = _as_contig_np(a, np.float32)
+        bb = _as_contig_np(b, np.float32)
+        if aa.ndim != 3 or bb.shape != aa.shape:
+            raise ValueError(f"Expected matching 3D arrays for linear_scan_stateful, got {aa.shape} and {bb.shape}")
+        if channel_first:
+            B_b, D_b, T_b = aa.shape
+        else:
+            B_b, T_b, D_b = aa.shape
+        hi_a = _as_contig_np(h_init, np.float32) if h_init is not None else None
+        if hi_a is not None and hi_a.shape != (B_b, D_b):
+            raise ValueError(f"Expected h_init shape {(B_b, D_b)}, got {hi_a.shape}")
+        self._ensure_arena(aa.nbytes * 3 + B_b * D_b * 16 + 4096)
+        self.reset_arena()
+        pa, _ = self._stage_np(aa, np.float32, slot=0)
+        pb, _ = self._stage_np(bb, np.float32, slot=1)
+        phi, _ = self._stage_np(hi_a, np.float32, slot=0)
+        so = self.alloc_slice(aa.shape, np.float32)
+        shf = self.alloc_slice((B_b, D_b), np.float32) if return_final else None
+        rc = self.lib.cml_linear_scan_stateful_f32(
+            self.handle, pa, pb, phi, so.ptr, shf.ptr if shf else 0,
+            B_b, D_b, T_b, layout, mc_mode, 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_linear_scan_stateful_f32 failed")
+        out_h = self.download_pinned(so, slot=0)
+        if return_final and shf is not None:
+            return out_h, self.download_pinned(shf, slot=1)
+        return out_h
+
+    # --- 20..22. Native O(log N) Blelloch Exclusive Prefix Scan & O(N + K) Counting-Radix Bucketing ---
+
+    def prefix_scan_u32(
+        self,
+        vals: Any,
+        *,
+        return_total: bool = False,
+        sync: bool = True,
+    ) -> Any:
+        """Exact O(log N) Blelloch work-efficient exclusive prefix scan in LDS (`N <= 1024`)."""
+        if _is_torch_gpu_tensor(vals):
+            import torch
+            vc = vals.contiguous().view(-1)
+            N = int(vc.numel())
+            if N > 1024:
+                raise ValueError(f"prefix_scan_u32 supports N <= 1024, got N={N}")
+            out_pre = torch.empty_like(vc)
+            out_tot = torch.empty((1,), device=vc.device, dtype=vc.dtype) if return_total else None
+            rc = self.lib.cml_prefix_scan_u32(
+                self.handle,
+                int(vc.data_ptr()) if N > 0 else 0,
+                int(out_pre.data_ptr()) if N > 0 else 0,
+                int(out_tot.data_ptr()) if out_tot is not None else 0,
+                N, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_prefix_scan_u32 failed")
+            return (out_pre.view(vals.shape), out_tot) if return_total else out_pre.view(vals.shape)
+
+        va = _as_contig_np(vals, np.uint32).ravel()
+        N = int(va.size)
+        if N > 1024:
+            raise ValueError(f"prefix_scan_u32 supports N <= 1024, got N={N}")
+        self._ensure_arena(max(N * 12, 64) + 4096)
+        self.reset_arena()
+        pin = 0
+        spre = None
+        if N > 0:
+            pin, _ = self._stage_np(va, np.uint32, slot=0)
+            spre = self.alloc_slice((N,), np.uint32)
+        stot = self.alloc_slice((1,), np.uint32) if return_total else None
+        rc = self.lib.cml_prefix_scan_u32(
+            self.handle, pin, spre.ptr if spre else 0, stot.ptr if stot else 0, N, 1
+        )
+        if rc != 0:
+            raise RuntimeError("cml_prefix_scan_u32 failed")
+        pre = self.download_pinned(spre, slot=0) if spre is not None else np.zeros((0,), dtype=np.uint32)
+        if return_total and stot is not None:
+            tot = int(self.download_pinned(stot, slot=1)[0])
+            return pre, tot
+        return pre
+
+    def radix_bucket(
+        self,
+        keys: Any,
+        values: Any = None,
+        *,
+        num_buckets: int = 256,
+        shift: int = 0,
+        mask: int = 0xFF,
+        sync: bool = True,
+    ) -> dict[str, Any]:
+        """Native O(N + K) GPU counting-radix bucketing (LDS histogram + Blelloch scan + scatter).
+
+        Keys are bucketed by `b = (key >> shift) & mask` (`0 <= b < num_buckets <= 256`).
+        Supports optional paired `values` (`uint32`/`int32`) and both PyTorch GPU & NumPy inputs.
+        """
+        nb = int(num_buckets)
+        sh = int(shift) & 31
+        mk = int(mask) & 0xFFFFFFFF
+        if nb <= 0 or nb > 256:
+            raise ValueError(f"radix_bucket requires 1 <= num_buckets <= 256, got {nb}")
+
+        if _is_torch_gpu_tensor(keys):
+            import torch
+            kc = keys.contiguous().view(-1)
+            N = int(kc.numel())
+            vc = values.contiguous().view(-1) if values is not None else None
+            if vc is not None and int(vc.numel()) != N:
+                raise ValueError(f"keys length {N} != values length {int(vc.numel())}")
+            dev = kc.device
+            counts = torch.empty((nb,), device=dev, dtype=torch.int32)
+            offsets = torch.empty((nb,), device=dev, dtype=torch.int32)
+            cursors = torch.empty((nb,), device=dev, dtype=torch.int32)
+            keys_out = torch.empty_like(kc)
+            vals_out = torch.empty_like(vc) if vc is not None else None
+            rc = self.lib.cml_radix_bucket_u32(
+                self.handle,
+                int(kc.data_ptr()) if N > 0 else 0,
+                int(vc.data_ptr()) if (vc is not None and N > 0) else 0,
+                int(counts.data_ptr()),
+                int(offsets.data_ptr()),
+                int(cursors.data_ptr()),
+                int(keys_out.data_ptr()) if N > 0 else 0,
+                int(vals_out.data_ptr()) if (vals_out is not None and N > 0) else 0,
+                N, nb, sh, mk, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_radix_bucket_u32 failed")
+            return {
+                "keys": keys_out,
+                "values": vals_out,
+                "counts": counts,
+                "offsets": offsets,
+                "kernel_ms": self.last_kernel_ms,
+            }
+
+        ka = _as_contig_np(keys, np.uint32).ravel()
+        N = int(ka.size)
+        va = _as_contig_np(values, np.uint32).ravel() if values is not None else None
+        if va is not None and int(va.size) != N:
+            raise ValueError(f"keys length {N} != values length {int(va.size)}")
+        self._ensure_arena(N * (16 if va is not None else 8) + nb * 16 + 8192)
+        self.reset_arena()
+        pki = 0
+        pvi = 0
+        sko = None
+        svo = None
+        if N > 0:
+            pki, _ = self._stage_np(ka, np.uint32, slot=0)
+            if va is not None:
+                pvi, _ = self._stage_np(va, np.uint32, slot=1)
+            sko = self.alloc_slice((N,), np.uint32)
+            if va is not None:
+                svo = self.alloc_slice((N,), np.uint32)
+        scnt = self.alloc_slice((nb,), np.uint32)
+        spre = self.alloc_slice((nb,), np.uint32)
+        scur = self.alloc_slice((nb,), np.uint32)
+        rc = self.lib.cml_radix_bucket_u32(
+            self.handle, pki, pvi, scnt.ptr, spre.ptr, scur.ptr,
+            sko.ptr if sko else 0, svo.ptr if svo else 0,
+            N, nb, sh, mk, 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_radix_bucket_u32 failed")
+        return {
+            "keys": self.download_pinned(sko, slot=0) if sko is not None else np.zeros((0,), dtype=np.uint32),
+            "values": self.download_pinned(svo, slot=1) if svo is not None else None,
+            "counts": self.download_pinned(scnt, slot=0),
+            "offsets": self.download_pinned(spre, slot=1),
+            "kernel_ms": self.last_kernel_ms,
+        }
+
+    # --- 23. Zero-Dependency Coalesced Wave32 Register-Input GEMV (+ Bias + Fused Act) ---
+
+    def wave32_gemv(
+        self,
+        x: Any,
+        weight: Any,
+        bias: Any = None,
+        *,
+        act: str | None = None,
+        sync: bool = True,
+    ) -> Any:
+        """Zero-dependency coalesced Wave32 GEMV: `Y = act(X @ W^T + bias)` (`0` cuBLAS/rocBLAS/Torch deps).
+
+        Args:
+            x: shape `(..., K)` (1D `(K,)` or ND `(..., K)`).
+            weight: shape `(N, K)`.
+            bias: optional shape `(N,)`.
+            act: `None` (linear) or one of `'gelu'`, `'silu'`, `'safe_softplus'`, `'relu'`, `'elu'`.
+        """
+        act_mode = 0xFFFFFFFF if act is None else ACT_MODE_MAP[act.lower()]
+        if _is_torch_gpu_tensor(x) and _is_torch_gpu_tensor(weight):
+            import torch
+            xc = x.contiguous()
+            wc = weight.contiguous()
+            bc = bias.contiguous() if bias is not None else None
+            if wc.ndim != 2:
+                raise ValueError(f"weight must be 2D (N, K), got shape {tuple(wc.shape)}")
+            N, K = int(wc.shape[0]), int(wc.shape[1])
+            if int(xc.shape[-1]) != K:
+                raise ValueError(f"x last dim {int(xc.shape[-1])} != weight K {K}")
+            out_shape = tuple(xc.shape[:-1]) + (N,)
+            M = int(xc.numel() // K)
+            y = torch.empty(out_shape, device=xc.device, dtype=xc.dtype)
+            rc = self.lib.cml_wave32_gemv_f32(
+                self.handle,
+                int(xc.data_ptr()),
+                int(wc.data_ptr()),
+                int(bc.data_ptr()) if bc is not None else 0,
+                int(y.data_ptr()),
+                M, N, K, act_mode, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_wave32_gemv_f32 failed")
+            return y
+
+        xa = _as_contig_np(x, np.float32)
+        wa = _as_contig_np(weight, np.float32)
+        if wa.ndim != 2:
+            raise ValueError(f"weight must be 2D (N, K), got shape {wa.shape}")
+        N, K = int(wa.shape[0]), int(wa.shape[1])
+        if xa.ndim < 1 or int(xa.shape[-1]) != K:
+            raise ValueError(f"x shape {xa.shape} incompatible with weight shape {wa.shape}")
+        out_shape = xa.shape[:-1] + (N,)
+        M = int(xa.size // K)
+        ba = _as_contig_np(bias, np.float32) if bias is not None else None
+        if ba is not None and ba.shape != (N,):
+            raise ValueError(f"bias shape {ba.shape} != ({N},)")
+        self._ensure_arena(xa.nbytes + wa.nbytes + (ba.nbytes if ba is not None else 0) + M * N * 4 + 8192)
+        self.reset_arena()
+        px, _ = self._stage_np(xa, np.float32, slot=0)
+        pw, _ = self._stage_np(wa, np.float32, slot=1)
+        pb, _ = self._stage_np(ba, np.float32, slot=0)
+        sy = self.alloc_slice(out_shape, np.float32)
+        rc = self.lib.cml_wave32_gemv_f32(self.handle, px, pw, pb, sy.ptr, M, N, K, act_mode, 1)
+        if rc != 0:
+            raise RuntimeError("cml_wave32_gemv_f32 failed")
+        return self.download_pinned(sy, slot=0)
+
 
 def ref_linear_scan(a: np.ndarray, b: np.ndarray, *, channel_first: bool = True) -> np.ndarray:
     """Exact sequential reference for `h[t] = a[t] * h[t-1] + b[t]` (`O(B*D*T)`)."""
@@ -1332,3 +1660,100 @@ def ref_unpack_bitplane_fwht64_bf16(
         acc += al[:, p : p + 1] * sgn
     rot = ref_kron_fwht64(acc, normalize=normalize)
     return _f32_to_bf16_u16_ref(rot)
+
+
+def ref_linear_scan_stateful(
+    a: np.ndarray,
+    b: np.ndarray,
+    h_init: np.ndarray | None = None,
+    *,
+    return_final: bool = False,
+    channel_first: bool = True,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Exact sequential reference for stateful `h[t] = a[t] * h[t-1] + b[t]` with optional `h_init`."""
+    aa = np.asarray(a, dtype=np.float32)
+    bb = np.asarray(b, dtype=np.float32)
+    out = np.empty_like(aa, dtype=np.float32)
+    if channel_first:
+        h = (
+            np.asarray(h_init, dtype=np.float32).copy()
+            if h_init is not None
+            else np.zeros(aa.shape[:2], dtype=np.float32)
+        )
+        for t in range(aa.shape[2]):
+            h = aa[:, :, t] * h + bb[:, :, t]
+            out[:, :, t] = h
+    else:
+        h = (
+            np.asarray(h_init, dtype=np.float32).copy()
+            if h_init is not None
+            else np.zeros((aa.shape[0], aa.shape[2]), dtype=np.float32)
+        )
+        for t in range(aa.shape[1]):
+            h = aa[:, t, :] * h + bb[:, t, :]
+            out[:, t, :] = h
+    if return_final:
+        return out, h.astype(np.float32)
+    return out
+
+
+def ref_prefix_scan_u32(
+    vals: np.ndarray,
+    *,
+    return_total: bool = False,
+) -> np.ndarray | tuple[np.ndarray, int]:
+    """Exact CPU reference for exclusive `uint32` prefix scan."""
+    va = np.asarray(vals, dtype=np.uint32).ravel()
+    n = int(va.size)
+    out = np.zeros((n,), dtype=np.uint32)
+    if n > 1:
+        out[1:] = np.cumsum(va[:-1], dtype=np.uint64).astype(np.uint32)
+    if return_total:
+        tot = int(np.sum(va, dtype=np.uint64) & np.uint64(0xFFFFFFFF)) if n > 0 else 0
+        return out, tot
+    return out
+
+
+def ref_radix_bucket(
+    keys: np.ndarray,
+    values: np.ndarray | None = None,
+    *,
+    num_buckets: int = 256,
+    shift: int = 0,
+    mask: int = 0xFF,
+) -> dict[str, Any]:
+    """Exact O(N + K) CPU counting-radix bucketing reference."""
+    ka = np.asarray(keys, dtype=np.uint32).ravel()
+    va = np.asarray(values, dtype=np.uint32).ravel() if values is not None else None
+    nb = int(num_buckets)
+    sh = np.uint32(int(shift) & 31)
+    mk = np.uint32(int(mask) & 0xFFFFFFFF)
+    buckets = (ka >> sh) & mk
+    valid = buckets < np.uint32(nb)
+    counts = np.bincount(buckets[valid].astype(np.int64), minlength=nb)[:nb].astype(np.uint32)
+    offsets = ref_prefix_scan_u32(counts, return_total=False)
+    order = np.argsort(buckets, kind="stable")
+    return {
+        "keys": ka[order].astype(np.uint32),
+        "values": va[order].astype(np.uint32) if va is not None else None,
+        "counts": counts,
+        "offsets": offsets,
+    }
+
+
+def ref_wave32_gemv(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+    *,
+    act: str | None = None,
+) -> np.ndarray:
+    """Exact FP32 CPU reference for `Y = act(X @ W^T + bias)`."""
+    xa = np.asarray(x, dtype=np.float32)
+    wa = np.asarray(weight, dtype=np.float32)
+    y = np.matmul(xa, wa.T).astype(np.float32)
+    if bias is not None:
+        y = (y + np.asarray(bias, dtype=np.float32)).astype(np.float32)
+    if act is not None:
+        y = ref_bias_act(y, None, act=act)
+    return y.astype(np.float32)

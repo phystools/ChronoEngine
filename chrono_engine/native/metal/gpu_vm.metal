@@ -2,7 +2,7 @@
 // License: MITNC-1.0 (Chrono — https://github.com/phystools/Chrono)
 //
 // Exact 1:1 ABI mirror of `gpu_vm.gpu` (`chrono_vm_execute_f32`, ABI spec "PPUP").
-// Zero C++ lambdas, zero 64-bit floating-point types, pure LF, 96 B threadgroup memory!
+// Zero C++ lambdas, zero 64-bit floating-point types, pure LF, 4,132 B threadgroup memory (v2 LDS hoisting)!
 
 #include "chrono_metal_common.h"
 
@@ -17,6 +17,7 @@ constant uint CVM_OP_AXPBY        = 7u;
 constant uint CVM_OP_VEC_FMA      = 8u;
 
 constant uint CVM_NULL_OFF        = 0xFFFFFFFFu;
+constant uint CVM_HOIST_MAX_OPS   = 64u;
 
 inline float cvm_block_reduce_sum_256_mtl(float v, threadgroup float* s_red, uint tid) {
     const uint lane32 = tid & 31u;
@@ -28,10 +29,10 @@ inline float cvm_block_reduce_sum_256_mtl(float v, threadgroup float* s_red, uin
     if (wid32 == 0u) {
         tot = (lane32 < 8u) ? s_red[lane32] : 0.0f;
         tot = simd_sum(tot);
-        if (lane32 == 0u) s_red[0] = tot;
+        if (lane32 == 0u) s_red[8] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return s_red[0];
+    return s_red[8];
 }
 
 inline float cvm_apply_act_mtl(float x, uint mode) {
@@ -68,8 +69,8 @@ kernel void chrono_vm_execute_f32(
     const uint lane32 = tid & 31u;
     const uint wid32  = tid >> 5;
 
-    threadgroup float s_red[8];
-    threadgroup uint  s_op[16];
+    threadgroup float s_red[9];
+    threadgroup uint  s_prog[CVM_HOIST_MAX_OPS * 16u];
 
     uint eff_ops = 0u;
     uint max_M = 0u;
@@ -85,26 +86,41 @@ kernel void chrono_vm_execute_f32(
         return;
     }
 
+    const bool hoisted = (eff_ops <= CVM_HOIST_MAX_OPS);
+    if (hoisted) {
+        const uint total_words = eff_ops * 16u;
+        for (uint w = tid; w < total_words; w += 256u) {
+            s_prog[w] = ops_words[w];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     for (uint row = tg_pos.x; row < max_M; row += num_tgs.x) {
         for (uint pc = 0u; pc < eff_ops; ++pc) {
-            if (tid < 16u) {
-                s_op[tid] = ops_words[pc * 16u + tid];
+            const threadgroup uint* cur_op;
+            if (hoisted) {
+                cur_op = &s_prog[pc * 16u];
+            } else {
+                if (tid < 16u) {
+                    s_prog[tid] = ops_words[pc * 16u + tid];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                cur_op = &s_prog[0];
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const uint opcode  = s_op[0];
+            const uint opcode  = cur_op[0];
             if (opcode == CVM_OP_HALT) break;
 
-            const uint flags   = s_op[1];
-            const uint op_M    = s_op[2];
-            const uint op_D    = s_op[3];
-            const uint off_a   = s_op[4];
-            const uint off_b   = s_op[5];
-            const uint off_c   = s_op[6];
-            const uint off_out = s_op[7];
-            const uint off_aux = s_op[8];
-            const uint param0  = s_op[9];
-            const uint param1  = s_op[10];
+            const uint flags   = cur_op[1];
+            const uint op_M    = cur_op[2];
+            const uint op_D    = cur_op[3];
+            const uint off_a   = cur_op[4];
+            const uint off_b   = cur_op[5];
+            const uint off_c   = cur_op[6];
+            const uint off_out = cur_op[7];
+            const uint off_aux = cur_op[8];
+            const uint param0  = cur_op[9];
+            const uint param1  = cur_op[10];
 
             if (row < op_M && op_D > 0u) {
                 const ulong row_off = static_cast<ulong>(row) * static_cast<ulong>(op_D);
@@ -393,7 +409,9 @@ kernel void chrono_vm_execute_f32(
                 }
             }
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!hoisted) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 

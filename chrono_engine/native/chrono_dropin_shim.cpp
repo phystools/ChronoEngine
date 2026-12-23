@@ -18,6 +18,7 @@
 #include "chrono_win_queue.hpp"
 #include "chrono_baremetal_linux.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
     #define CHRONO_SHIM_API __declspec(dllexport)
@@ -50,8 +52,10 @@ struct ShimContext {
 };
 
 struct ShimState {
-    std::mutex                                  mu;
-    std::unique_ptr<gpu_sim::GpuBackend>        backend;
+    std::mutex                                         mu;
+    std::unique_ptr<gpu_sim::GpuBackend>               backend;
+    std::vector<std::unique_ptr<gpu_sim::GpuBackend>>  retired_backends;
+    std::atomic<gpu_sim::GpuBackend*>                  fast_backend{nullptr};
     chrono::winqueue::ScopedWinHighResTimer     hires_timer{0u}; // acquired on init
     bool                                        initialized = false;
     int                                         active_device = 0;
@@ -101,7 +105,8 @@ int ensure_backend_locked(ShimState& st, int req_dev) {
         return kErrSuccess;
     }
     if (st.backend) {
-        st.backend.reset();
+        st.fast_backend.store(nullptr, std::memory_order_release);
+        st.retired_backends.push_back(std::move(st.backend));
         st.initialized = false;
     }
     std::string pref = get_env_str("CHRONO_SHIM_BACKEND");
@@ -138,11 +143,16 @@ int ensure_backend_locked(ShimState& st, int req_dev) {
     } else {
         st.device_count = 1;
     }
+    st.fast_backend.store(st.backend.get(), std::memory_order_release);
     return kErrSuccess;
 }
 
 gpu_sim::GpuBackend* get_ready_backend() {
     ShimState& st = shim_state();
+    // O(1) lock-free acquire fast path (eliminates per-launch mutex contention on hot path!)
+    if (auto* b = st.fast_backend.load(std::memory_order_acquire)) {
+        return b;
+    }
     std::lock_guard<std::mutex> lk(st.mu);
     if (!st.backend) {
         if (ensure_backend_locked(st, -1) != kErrSuccess) return nullptr;
@@ -984,7 +994,9 @@ CHRONO_SHIM_API int chrono_shim_baremetal_packet_selftest(void) {
 CHRONO_SHIM_API int chrono_shim_shutdown(void) {
     ShimState& st = shim_state();
     std::lock_guard<std::mutex> lk(st.mu);
+    st.fast_backend.store(nullptr, std::memory_order_release);
     st.backend.reset();
+    st.retired_backends.clear();
     st.hires_timer.release();
     st.initialized = false;
     st.device_count = 0;

@@ -1,7 +1,7 @@
-// metal/gpu_ml_ops.metal — Chrono v4.2 General-Purpose Single-Pass ML/AI Kernels (Apple Metal 3/4)
+// metal/gpu_ml_ops.metal — Chrono v4.2.3 General-Purpose Single-Pass ML/AI Kernels (Apple Metal 3/4)
 //
-// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (12 kernels).
-// Zero C++ lambdas, zero `double` types, <= 32 KB threadgroup memory!
+// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (23 kernels).
+// Zero C++ lambdas, zero FP64 types, <= 32 KB threadgroup memory!
 
 #include "chrono_metal_common.h"
 
@@ -37,7 +37,7 @@ inline float cml_apply_act_bwd_mtl(float x, uint mode) {
     return (x > 0.0f) ? 1.0f : exp(x);
 }
 
-// 1. Single-Pass Fused Residual Add + RMSNorm
+// 1. Single-Pass Fused Residual Add + RMSNorm (D <= 128: 8 rows/tg zero-barrier SIMD32 fast path!)
 kernel void chrono_ml_residual_rmsnorm_f32(
     const device float* x       [[buffer(0)]],
     const device float* res     [[buffer(1)]],
@@ -50,7 +50,37 @@ kernel void chrono_ml_residual_rmsnorm_f32(
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid   [[thread_index_in_threadgroup]])
 {
-    if (tg_id >= M || D == 0u) return;
+    if (D == 0u) return;
+
+    if (D <= 128u) {
+        const uint lane32 = tid & 31u;
+        const uint row = tg_id * 8u + (tid >> 5);
+        if (row >= M) return;
+        const ulong base = static_cast<ulong>(row) * static_cast<ulong>(D);
+        float reg[4];
+        float sq_sum = 0.0f;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = lane32 + k * 32u;
+            if (col < D) {
+                float h = x[base + col] + (res ? res[base + col] : 0.0f);
+                reg[k] = h;
+                if (out_res) out_res[base + col] = h;
+                sq_sum = fma(h, h, sq_sum);
+            }
+        }
+        float total_sq = simd_sum(sq_sum);
+        float inv_rms = rsqrt(total_sq / static_cast<float>(D) + eps);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = lane32 + k * 32u;
+            if (col < D) {
+                float w = weight ? weight[col] : 1.0f;
+                out_y[base + col] = reg[k] * inv_rms * w;
+            }
+        }
+        return;
+    }
+
+    if (tg_id >= M) return;
     const ulong base = static_cast<ulong>(tg_id) * static_cast<ulong>(D);
     threadgroup float smem[8];
 
@@ -94,7 +124,7 @@ kernel void chrono_ml_residual_rmsnorm_f32(
     }
 }
 
-// 2. Single-Pass Fused Residual Add + LayerNorm
+// 2. Single-Pass Fused Residual Add + LayerNorm (D <= 128: 8 rows/tg zero-barrier SIMD32 fast path!)
 kernel void chrono_ml_residual_layernorm_f32(
     const device float* x       [[buffer(0)]],
     const device float* res     [[buffer(1)]],
@@ -108,9 +138,49 @@ kernel void chrono_ml_residual_layernorm_f32(
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid   [[thread_index_in_threadgroup]])
 {
-    if (tg_id >= M || D == 0u) return;
-    const ulong base = static_cast<ulong>(tg_id) * static_cast<ulong>(D);
+    if (D == 0u) return;
     const float inv_d = 1.0f / static_cast<float>(D);
+
+    if (D <= 128u) {
+        const uint lane32 = tid & 31u;
+        const uint row = tg_id * 8u + (tid >> 5);
+        if (row >= M) return;
+        const ulong base = static_cast<ulong>(row) * static_cast<ulong>(D);
+        float reg[4];
+        float s1 = 0.0f;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = lane32 + k * 32u;
+            if (col < D) {
+                float h = x[base + col] + (res ? res[base + col] : 0.0f);
+                reg[k] = h;
+                if (out_res) out_res[base + col] = h;
+                s1 += h;
+            }
+        }
+        float mean = simd_sum(s1) * inv_d;
+        float s2 = 0.0f;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = lane32 + k * 32u;
+            if (col < D) {
+                float d = reg[k] - mean;
+                reg[k] = d;
+                s2 = fma(d, d, s2);
+            }
+        }
+        float inv_std = rsqrt(simd_sum(s2) * inv_d + eps);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = lane32 + k * 32u;
+            if (col < D) {
+                float g = gamma ? gamma[col] : 1.0f;
+                float b = beta  ? beta[col]  : 0.0f;
+                out_y[base + col] = fma(reg[k] * inv_std, g, b);
+            }
+        }
+        return;
+    }
+
+    if (tg_id >= M) return;
+    const ulong base = static_cast<ulong>(tg_id) * static_cast<ulong>(D);
     threadgroup float smem[8];
 
     if (D <= 1024u) {
@@ -210,7 +280,7 @@ kernel void chrono_ml_bias_act_bwd_f32(
     dx[idx] = dy[idx] * cml_apply_act_bwd_mtl(v, act_mode);
 }
 
-// 5. Single-Pass Fused Depthwise Conv1D + Optional Residual + LayerNorm
+// 5. Single-Pass Fused Depthwise Conv1D + Optional Residual + LayerNorm (C <= 128: 8 rows/tg zero-barrier SIMD32!)
 kernel void chrono_ml_fused_dwconv1d_ln_f32(
     const device float* x         [[buffer(0)]],
     const device float* weight    [[buffer(1)]],
@@ -224,18 +294,71 @@ kernel void chrono_ml_fused_dwconv1d_ln_f32(
     constant uint&      K         [[buffer(9)]],
     constant uint&      flags     [[buffer(10)]],
     constant float&     eps       [[buffer(11)]],
-    uint bt  [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]])
 {
-    if (bt >= B * T || T == 0u || C == 0u || K == 0u) return;
-    const uint b = bt / T;
-    const uint t = bt - b * T;
+    if (B == 0u || T == 0u || C == 0u || K == 0u) return;
     const bool causal = (flags & 1u) != 0u;
     const bool add_res = (flags & 2u) != 0u;
     const int t_offset = causal ? (1 - static_cast<int>(K)) : (-static_cast<int>(K >> 1));
+    const float inv_c = 1.0f / static_cast<float>(C);
+    const uint total_bt = B * T;
+
+    if (C <= 128u) {
+        const uint lane32 = tid & 31u;
+        const uint bt = tg_id * 8u + (tid >> 5);
+        if (bt >= total_bt) return;
+        const uint b = bt / T;
+        const uint t = bt - b * T;
+        const ulong seq_base = static_cast<ulong>(b) * static_cast<ulong>(T) * static_cast<ulong>(C);
+        const ulong out_base = seq_base + static_cast<ulong>(t) * static_cast<ulong>(C);
+        float reg[4];
+        float s1 = 0.0f;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = lane32 + j * 32u;
+            if (c < C) {
+                float acc = conv_bias ? conv_bias[c] : 0.0f;
+                const ulong w_base = static_cast<ulong>(c) * static_cast<ulong>(K);
+                for (uint k = 0u; k < K; ++k) {
+                    int ts = static_cast<int>(t) + t_offset + static_cast<int>(k);
+                    if (ts >= 0 && ts < static_cast<int>(T)) {
+                        float xv = x[seq_base + static_cast<ulong>(ts) * static_cast<ulong>(C) + c];
+                        acc = fma(xv, weight[w_base + k], acc);
+                    }
+                }
+                if (add_res) acc += x[out_base + c];
+                reg[j] = acc;
+                s1 += acc;
+            }
+        }
+        float mean = simd_sum(s1) * inv_c;
+        float s2 = 0.0f;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = lane32 + j * 32u;
+            if (c < C) {
+                float d = reg[j] - mean;
+                reg[j] = d;
+                s2 = fma(d, d, s2);
+            }
+        }
+        float inv_std = rsqrt(simd_sum(s2) * inv_c + eps);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = lane32 + j * 32u;
+            if (c < C) {
+                float g = ln_gamma ? ln_gamma[c] : 1.0f;
+                float bb = ln_beta ? ln_beta[c] : 0.0f;
+                out_y[out_base + c] = fma(reg[j] * inv_std, g, bb);
+            }
+        }
+        return;
+    }
+
+    const uint bt = tg_id;
+    if (bt >= total_bt) return;
+    const uint b = bt / T;
+    const uint t = bt - b * T;
     const ulong seq_base = static_cast<ulong>(b) * static_cast<ulong>(T) * static_cast<ulong>(C);
     const ulong out_base = seq_base + static_cast<ulong>(t) * static_cast<ulong>(C);
-    const float inv_c = 1.0f / static_cast<float>(C);
     threadgroup float smem[8];
 
     if (C <= 1024u) {
@@ -749,7 +872,7 @@ kernel void chrono_ml_sparse_delta_update_f32(
     }
 }
 
-// 13. Exact O(B*D*T) Linear-Time Parallel Associative Scan (Zero LDS, Zero Double)
+// 13. Exact O(B*D*T) Linear-Time Parallel Associative Scan (Zero LDS, Zero FP64)
 kernel void chrono_ml_linear_scan_f32(
     const device float* a_in    [[buffer(0)]],
     const device float* b_in    [[buffer(1)]],
@@ -801,7 +924,7 @@ kernel void chrono_ml_linear_scan_f32(
     }
 }
 
-// 14. Exact Gauss-Seidel Cross-Block Sparse Trailing Residual Update (Zero Double)
+// 14. Exact Gauss-Seidel Cross-Block Sparse Trailing Residual Update (Zero FP64)
 kernel void chrono_ml_sparse_trail_update_f32(
     const device ushort* H_f16         [[buffer(0)]],
     const device float*  h_scale       [[buffer(1)]],
@@ -863,7 +986,7 @@ kernel void chrono_ml_sparse_trail_update_f32(
     }
 }
 
-// 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward (Zero LDS, Zero Double)
+// 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward (Zero LDS, Zero FP64)
 kernel void chrono_ml_linear_scan_bwd_f32(
     const device float* a_in    [[buffer(0)]],
     const device float* h_fwd   [[buffer(1)]],
@@ -941,7 +1064,7 @@ kernel void chrono_ml_linear_scan_bwd_f32(
     }
 }
 
-// 16. Single-Pass Fused Binary Unpack + Register-Resident FWHT-64 -> BF16 RNE (Zero LDS, Zero Double)
+// 16. Single-Pass Fused Binary Unpack + Register-Resident FWHT-64 -> BF16 RNE (Zero LDS, Zero FP64)
 kernel void chrono_ml_unpack_bitplane_fwht64_bf16(
     const device uint*  packed    [[buffer(0)]],
     const device float* alpha     [[buffer(1)]],
@@ -1005,4 +1128,434 @@ kernel void chrono_ml_unpack_bitplane_fwht64_bf16(
                          + static_cast<ulong>(lane32) * 2ul;
     out_bf16[out_base]       = hs_f32_to_bf16_rne(a);
     out_bf16[out_base + 1ul] = hs_f32_to_bf16_rne(b);
+}
+
+// 17. Stateful O(1)-Streaming / Chunked-BPTT Parallel Associative Linear Scan (Zero LDS, Zero FP64)
+kernel void chrono_ml_linear_scan_stateful_f32(
+    const device float* a_in    [[buffer(0)]],
+    const device float* b_in    [[buffer(1)]],
+    const device float* h_init  [[buffer(2)]],
+    device float*       out_h   [[buffer(3)]],
+    device float*       h_final [[buffer(4)]],
+    constant uint&      B_batch [[buffer(5)]],
+    constant uint&      D       [[buffer(6)]],
+    constant uint&      T       [[buffer(7)]],
+    constant uint&      layout  [[buffer(8)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    const ulong total_ch = static_cast<ulong>(B_batch) * static_cast<ulong>(D);
+    if (total_ch == 0ul || T == 0u) return;
+
+    if (T == 1u) {
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+        if (ch >= total_ch) return;
+        const float h0 = h_init ? h_init[ch] : 0.0f;
+        const float ht = fma(a_in[ch], h0, b_in[ch]);
+        if (out_h) out_h[ch] = ht;
+        if (h_final) h_final[ch] = ht;
+        return;
+    }
+
+    if (layout == 0u) {
+        const uint lane32 = tid & 31u;
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 8ul + static_cast<ulong>(tid >> 5);
+        if (ch >= total_ch) return;
+
+        const ulong base = ch * static_cast<ulong>(T);
+        float h_carry = h_init ? h_init[ch] : 0.0f;
+        for (uint t0 = 0u; t0 < T; t0 += 32u) {
+            const uint t = t0 + lane32;
+            const bool valid = (t < T);
+            float av = valid ? a_in[base + t] : 1.0f;
+            float bv = valid ? b_in[base + t] : 0.0f;
+            for (uint off = 1u; off < 32u; off <<= 1u) {
+                const float ap = simd_shuffle_up(av, static_cast<ushort>(off));
+                const float bp = simd_shuffle_up(bv, static_cast<ushort>(off));
+                if (lane32 >= off) {
+                    bv = fma(av, bp, bv);
+                    av = av * ap;
+                }
+            }
+            const float ht = fma(av, h_carry, bv);
+            if (valid && out_h) out_h[base + t] = ht;
+            h_carry = simd_broadcast(ht, 31);
+        }
+        if (h_final && lane32 == 0u) {
+            h_final[ch] = h_carry;
+        }
+    } else {
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+        if (ch >= total_ch) return;
+        const ulong b_idx = ch / static_cast<ulong>(D);
+        const ulong d_idx = ch - b_idx * static_cast<ulong>(D);
+        const ulong stride = static_cast<ulong>(D);
+        ulong off = b_idx * static_cast<ulong>(T) * stride + d_idx;
+        float h = h_init ? h_init[ch] : 0.0f;
+        for (uint t = 0u; t < T; ++t) {
+            h = fma(a_in[off], h, b_in[off]);
+            if (out_h) out_h[off] = h;
+            off += stride;
+        }
+        if (h_final) h_final[ch] = h;
+    }
+}
+
+// 18. Multi-CTA O(log T) Long-Context Associative Scan — Pass 1 (Chunk Reduce, 64 B TG mem)
+kernel void chrono_ml_linear_scan_chunk_reduce_f32(
+    const device float* a_in       [[buffer(0)]],
+    const device float* b_in       [[buffer(1)]],
+    device float*       out_h      [[buffer(2)]],
+    device float*       chunk_a    [[buffer(3)]],
+    device float*       chunk_b    [[buffer(4)]],
+    constant uint&      B_batch    [[buffer(5)]],
+    constant uint&      D          [[buffer(6)]],
+    constant uint&      T          [[buffer(7)]],
+    constant uint&      num_chunks [[buffer(8)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (num_chunks == 0u || T == 0u) return;
+    const ulong total_ch = static_cast<ulong>(B_batch) * static_cast<ulong>(D);
+    const ulong blk_id = static_cast<ulong>(tg_pos.x);
+    const ulong ch = blk_id / static_cast<ulong>(num_chunks);
+    if (ch >= total_ch) return;
+    const uint chunk_id = static_cast<uint>(blk_id - ch * static_cast<ulong>(num_chunks));
+
+    const uint lane32 = tid & 31u;
+    const uint wid32 = tid >> 5;
+    const ulong ch_base = ch * static_cast<ulong>(T);
+    const uint sub_start = chunk_id * 1024u + wid32 * 128u;
+
+    threadgroup float s_a[8];
+    threadgroup float s_b[8];
+
+    float loc_a[4];
+    float loc_b[4];
+    float sub_a = 1.0f;
+    float sub_b = 0.0f;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        const uint t = sub_start + s * 32u + lane32;
+        const bool valid = (t < T);
+        float av = valid ? a_in[ch_base + t] : 1.0f;
+        float bv = valid ? b_in[ch_base + t] : 0.0f;
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const float ap = simd_shuffle_up(av, static_cast<ushort>(off));
+            const float bp = simd_shuffle_up(bv, static_cast<ushort>(off));
+            if (lane32 >= off) {
+                bv = fma(av, bp, bv);
+                av = av * ap;
+            }
+        }
+        const float cb = fma(av, sub_b, bv);
+        const float ca = av * sub_a;
+        loc_a[s] = ca;
+        loc_b[s] = cb;
+        sub_a = simd_broadcast(ca, 31);
+        sub_b = simd_broadcast(cb, 31);
+    }
+
+    if (lane32 == 31u) {
+        s_a[wid32] = sub_a;
+        s_b[wid32] = sub_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (wid32 == 0u) {
+        float wa = (lane32 < 8u) ? s_a[lane32] : 1.0f;
+        float wb = (lane32 < 8u) ? s_b[lane32] : 0.0f;
+        for (uint off = 1u; off < 8u; off <<= 1u) {
+            const float ap = simd_shuffle_up(wa, static_cast<ushort>(off));
+            const float bp = simd_shuffle_up(wb, static_cast<ushort>(off));
+            if (lane32 >= off) {
+                wb = fma(wa, bp, wb);
+                wa = wa * ap;
+            }
+        }
+        if (lane32 < 8u) {
+            s_a[lane32] = wa;
+            s_b[lane32] = wb;
+        }
+        if (lane32 == 7u) {
+            const ulong out_idx = ch * static_cast<ulong>(num_chunks) + static_cast<ulong>(chunk_id);
+            chunk_a[out_idx] = wa;
+            chunk_b[out_idx] = wb;
+        }
+    }
+
+    if (out_h) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float h_in_sub = (wid32 == 0u) ? 0.0f : s_b[wid32 - 1u];
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint t = sub_start + s * 32u + lane32;
+            if (t < T) {
+                out_h[ch_base + t] = fma(loc_a[s], h_in_sub, loc_b[s]);
+            }
+        }
+    }
+}
+
+// 19. Multi-CTA O(log T) Long-Context Associative Scan — Pass 2 (Chunk Apply, 64 B TG mem)
+kernel void chrono_ml_linear_scan_chunk_apply_f32(
+    const device float* a_in        [[buffer(0)]],
+    const device float* b_in        [[buffer(1)]],
+    const device float* h_init      [[buffer(2)]],
+    const device float* chunk_carry [[buffer(3)]],
+    device float*       out_h       [[buffer(4)]],
+    device float*       h_final     [[buffer(5)]],
+    constant uint&      B_batch     [[buffer(6)]],
+    constant uint&      D           [[buffer(7)]],
+    constant uint&      T           [[buffer(8)]],
+    constant uint&      num_chunks  [[buffer(9)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (num_chunks == 0u || T == 0u) return;
+    const ulong total_ch = static_cast<ulong>(B_batch) * static_cast<ulong>(D);
+    const ulong blk_id = static_cast<ulong>(tg_pos.x);
+    const ulong ch = blk_id / static_cast<ulong>(num_chunks);
+    if (ch >= total_ch) return;
+    const uint chunk_id = static_cast<uint>(blk_id - ch * static_cast<ulong>(num_chunks));
+
+    const uint lane32 = tid & 31u;
+    const uint wid32 = tid >> 5;
+    const ulong ch_base = ch * static_cast<ulong>(T);
+    const uint sub_start = chunk_id * 1024u + wid32 * 128u;
+
+    threadgroup float s_a[8];
+    threadgroup float s_b[8];
+
+    float loc_a[4];
+    float loc_b[4];
+    float sub_a = 1.0f;
+    float sub_b = 0.0f;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        const uint t = sub_start + s * 32u + lane32;
+        const bool valid = (t < T);
+        float av = valid ? a_in[ch_base + t] : 1.0f;
+        float bv = valid ? b_in[ch_base + t] : 0.0f;
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const float ap = simd_shuffle_up(av, static_cast<ushort>(off));
+            const float bp = simd_shuffle_up(bv, static_cast<ushort>(off));
+            if (lane32 >= off) {
+                bv = fma(av, bp, bv);
+                av = av * ap;
+            }
+        }
+        const float cb = fma(av, sub_b, bv);
+        const float ca = av * sub_a;
+        loc_a[s] = ca;
+        loc_b[s] = cb;
+        sub_a = simd_broadcast(ca, 31);
+        sub_b = simd_broadcast(cb, 31);
+    }
+
+    if (lane32 == 31u) {
+        s_a[wid32] = sub_a;
+        s_b[wid32] = sub_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (wid32 == 0u) {
+        float wa = (lane32 < 8u) ? s_a[lane32] : 1.0f;
+        float wb = (lane32 < 8u) ? s_b[lane32] : 0.0f;
+        for (uint off = 1u; off < 8u; off <<= 1u) {
+            const float ap = simd_shuffle_up(wa, static_cast<ushort>(off));
+            const float bp = simd_shuffle_up(wb, static_cast<ushort>(off));
+            if (lane32 >= off) {
+                wb = fma(wa, bp, wb);
+                wa = wa * ap;
+            }
+        }
+        const float h_chunk_start = (chunk_id == 0u)
+            ? (h_init ? h_init[ch] : 0.0f)
+            : chunk_carry[ch * static_cast<ulong>(num_chunks) + static_cast<ulong>(chunk_id - 1u)];
+        const float h_sub_end = fma(wa, h_chunk_start, wb);
+        if (lane32 < 8u) {
+            s_b[lane32] = h_sub_end;
+        }
+        if (lane32 == 0u) {
+            s_a[0] = h_chunk_start;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (out_h) {
+        const float h_in_sub = (wid32 == 0u) ? s_a[0] : s_b[wid32 - 1u];
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint t = sub_start + s * 32u + lane32;
+            if (t < T) {
+                out_h[ch_base + t] = fma(loc_a[s], h_in_sub, loc_b[s]);
+            }
+        }
+    }
+    if (h_final && (chunk_id + 1u == num_chunks) && tid == 0u) {
+        h_final[ch] = s_b[7];
+    }
+}
+
+// 20. Native O(N + K) GPU Counting-Radix Histogram (Threadgroup-Privatized, 1 KB TG mem)
+kernel void chrono_ml_radix_hist_u32(
+    const device uint*  keys        [[buffer(0)]],
+    device atomic_uint* counts      [[buffer(1)]],
+    constant uint&      N           [[buffer(2)]],
+    constant uint&      num_buckets [[buffer(3)]],
+    constant uint&      shift       [[buffer(4)]],
+    constant uint&      mask        [[buffer(5)]],
+    uint3 tg_pos  [[threadgroup_position_in_grid]],
+    uint3 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]])
+{
+    if (!keys || !counts || num_buckets == 0u || num_buckets > 256u) return;
+    threadgroup atomic_uint s_hist[256];
+    atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong stride = static_cast<ulong>(num_tgs.x) * 256ul;
+    for (ulong i = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+         i < static_cast<ulong>(N);
+         i += stride)
+    {
+        const uint b = (keys[i] >> shift) & mask;
+        if (b < num_buckets) {
+            atomic_fetch_add_explicit(&s_hist[b], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < num_buckets) {
+        const uint c = atomic_load_explicit(&s_hist[tid], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&counts[tid], c, memory_order_relaxed);
+        }
+    }
+}
+
+// 21. Native O(log N) Blelloch Work-Efficient Exclusive Prefix Scan (N <= 1024, 4 KB TG mem)
+kernel void chrono_ml_prefix_scan_u32(
+    const device uint* in_vals    [[buffer(0)]],
+    device uint*       out_prefix [[buffer(1)]],
+    device uint*       out_total  [[buffer(2)]],
+    constant uint&     N          [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s_data[1024];
+
+    const uint i0 = tid;
+    const uint i1 = tid + 512u;
+    s_data[i0] = (in_vals && i0 < N) ? in_vals[i0] : 0u;
+    s_data[i1] = (in_vals && i1 < N) ? in_vals[i1] : 0u;
+
+    uint offset = 1u;
+    for (uint d = 512u; d > 0u; d >>= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < d) {
+            const uint ai = offset * (2u * tid + 1u) - 1u;
+            const uint bi = offset * (2u * tid + 2u) - 1u;
+            s_data[bi] += s_data[ai];
+        }
+        offset <<= 1u;
+    }
+
+    if (tid == 0u) {
+        if (out_total) out_total[0] = s_data[1023u];
+        s_data[1023u] = 0u;
+    }
+
+    for (uint d = 1u; d < 1024u; d <<= 1u) {
+        offset >>= 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < d) {
+            const uint ai = offset * (2u * tid + 1u) - 1u;
+            const uint bi = offset * (2u * tid + 2u) - 1u;
+            const uint t = s_data[ai];
+            s_data[ai] = s_data[bi];
+            s_data[bi] += t;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (out_prefix) {
+        if (i0 < N) out_prefix[i0] = s_data[i0];
+        if (i1 < N) out_prefix[i1] = s_data[i1];
+    }
+}
+
+// 22. Native O(N + K) GPU Counting-Radix Scatter (supports nullable vals)
+kernel void chrono_ml_radix_scatter_u32(
+    const device uint*  keys_in        [[buffer(0)]],
+    const device uint*  vals_in        [[buffer(1)]],
+    device atomic_uint* bucket_cursors [[buffer(2)]],
+    device uint*        keys_out       [[buffer(3)]],
+    device uint*        vals_out       [[buffer(4)]],
+    constant uint&      N              [[buffer(5)]],
+    constant uint&      shift          [[buffer(6)]],
+    constant uint&      mask           [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const ulong i = static_cast<ulong>(gid);
+    if (i >= static_cast<ulong>(N)) return;
+    const uint k = keys_in[i];
+    const uint b = (k >> shift) & mask;
+    const uint pos = atomic_fetch_add_explicit(&bucket_cursors[b], 1u, memory_order_relaxed);
+    keys_out[pos] = k;
+    if (vals_in && vals_out) {
+        vals_out[pos] = vals_in[i];
+    }
+}
+
+// 23. Zero-Dependency Coalesced SIMD32 Register-Input GEMV (+ Bias + Fused Act, 0 B TG mem)
+kernel void chrono_ml_wave32_gemv_f32(
+    const device float* X        [[buffer(0)]],
+    const device float* W        [[buffer(1)]],
+    const device float* bias     [[buffer(2)]],
+    device float*       Y        [[buffer(3)]],
+    constant uint&      M        [[buffer(4)]],
+    constant uint&      N        [[buffer(5)]],
+    constant uint&      K        [[buffer(6)]],
+    constant uint&      act_mode [[buffer(7)]],
+    uint3 tg_pos  [[threadgroup_position_in_grid]],
+    uint3 num_tgs [[threadgroups_per_grid]],
+    uint  tid     [[thread_index_in_threadgroup]])
+{
+    const uint lane32 = tid & 31u;
+    const uint n = tg_pos.x * 8u + (tid >> 5);
+    if (n >= N) return;
+
+    const device float* w_row = W + static_cast<ulong>(n) * static_cast<ulong>(K);
+    const uint k4 = K >> 2;
+    const bool vec4_ok = ((K & 3u) == 0u) && (k4 > 0u);
+    const float b_val = bias ? bias[n] : 0.0f;
+
+    for (uint m = tg_pos.y; m < M; m += num_tgs.y) {
+        const device float* x_row = X + static_cast<ulong>(m) * static_cast<ulong>(K);
+        float acc = 0.0f;
+        if (vec4_ok) {
+            const device float4* x4 = reinterpret_cast<const device float4*>(x_row);
+            const device float4* w4 = reinterpret_cast<const device float4*>(w_row);
+            for (uint i = lane32; i < k4; i += 32u) {
+                const float4 xv = x4[i];
+                const float4 wv = w4[i];
+                acc = fma(xv.x, wv.x, acc);
+                acc = fma(xv.y, wv.y, acc);
+                acc = fma(xv.z, wv.z, acc);
+                acc = fma(xv.w, wv.w, acc);
+            }
+        } else {
+            for (uint k = lane32; k < K; k += 32u) {
+                acc = fma(x_row[k], w_row[k], acc);
+            }
+        }
+
+        const float sum = simd_sum(acc);
+        if (lane32 == 0u) {
+            float val = sum + b_val;
+            if (act_mode != 0xFFFFFFFFu) {
+                val = cml_apply_act_mtl(val, act_mode);
+            }
+            Y[static_cast<ulong>(m) * static_cast<ulong>(N) + static_cast<ulong>(n)] = val;
+        }
+    }
 }

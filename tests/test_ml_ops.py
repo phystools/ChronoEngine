@@ -27,12 +27,16 @@ from chrono_engine.ml_ops import (
     ref_kron_fwht64,
     ref_linear_scan,
     ref_linear_scan_bwd,
+    ref_linear_scan_stateful,
+    ref_prefix_scan_u32,
+    ref_radix_bucket,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
     ref_unpack_bitplane_bf16,
     ref_unpack_bitplane_fwht64_bf16,
     ref_unperm_bitpack,
+    ref_wave32_gemv,
 )
 from chrono_engine.pipeline import (
     AsyncLayerPipeline,
@@ -256,6 +260,8 @@ def test_gpu_ml_ops_selftest_all_12_kernels() -> None:
         s0 = ops.get_stream()
         assert s0 != 0
         ops.set_stream(0)
+        assert ops.get_stream() == 0
+        ops.reset_stream()
         assert ops.get_stream() == s0
     finally:
         ops.close()
@@ -354,5 +360,265 @@ def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
         assert int(np.count_nonzero(gs_gpu["flip_cnt"] != fc_ref)) == 0
         assert float(np.max(np.abs(gs_gpu["G_row"] - G_ref))) < 1e-4
         assert float(np.max(np.abs(gs_gpu["BH_out"] - bh_ref))) < 1e-4
+    finally:
+        ops.close()
+
+
+def test_v013_cpu_refs_and_exports() -> None:
+    """CPU-only verification of v0.1.3 exports & pure-NumPy references."""
+    assert chrono.__version__ == "0.1.3"
+    assert hasattr(chrono, "WddmVramBudgetReport")
+    assert callable(chrono.check_wddm_vram_budget)
+    assert callable(chrono.safe_cuda_available)
+    vram_rep = chrono.check_wddm_vram_budget(64 * 1024 * 1024, total_vram_bytes=8 * 1024**3, free_vram_bytes=6 * 1024**3)
+    assert isinstance(vram_rep, chrono.WddmVramBudgetReport)
+    assert vram_rep.within_budget is True
+
+    rng = np.random.default_rng(77)
+    a = rng.uniform(0.5, 0.95, size=(2, 8, 40)).astype(np.float32)
+    b = rng.standard_normal((2, 8, 40)).astype(np.float32)
+    h0 = rng.standard_normal((2, 8)).astype(np.float32)
+    full_h, full_f = ref_linear_scan_stateful(a, b, h0, return_final=True)
+    h_p1, h_mid = ref_linear_scan_stateful(a[:, :, :17], b[:, :, :17], h0, return_final=True)
+    h_p2, h_end = ref_linear_scan_stateful(a[:, :, 17:], b[:, :, 17:], h_mid, return_final=True)
+    assert np.max(np.abs(np.concatenate([h_p1, h_p2], axis=2) - full_h)) < 1e-6
+    assert np.max(np.abs(h_end - full_f)) < 1e-6
+
+    pre, tot = ref_prefix_scan_u32(np.array([3, 1, 7, 2], dtype=np.uint32), return_total=True)
+    assert np.array_equal(pre, np.array([0, 3, 4, 11], dtype=np.uint32))
+    assert tot == 13
+
+    keys = np.array([0x102, 0x201, 0x302, 0x400], dtype=np.uint32)
+    vals = np.array([10, 20, 30, 40], dtype=np.uint32)
+    rb = ref_radix_bucket(keys, vals, num_buckets=4, shift=0, mask=0x3)
+    assert np.array_equal(rb["counts"], np.array([1, 1, 2, 0], dtype=np.uint32))
+    assert np.array_equal(rb["offsets"], np.array([0, 1, 2, 4], dtype=np.uint32))
+    assert np.array_equal(rb["keys"], np.array([0x400, 0x201, 0x102, 0x302], dtype=np.uint32))
+    assert np.array_equal(rb["values"], np.array([40, 20, 10, 30], dtype=np.uint32))
+
+    x = rng.standard_normal((3, 16)).astype(np.float32)
+    w = rng.standard_normal((5, 16)).astype(np.float32)
+    bias = rng.standard_normal((5,)).astype(np.float32)
+    y_lin = ref_wave32_gemv(x, w, bias, act=None)
+    assert np.max(np.abs(y_lin - (x @ w.T + bias))) < 1e-5
+    y_relu = ref_wave32_gemv(x, w, bias, act="relu")
+    assert np.max(np.abs(y_relu - np.maximum(x @ w.T + bias, 0.0))) < 1e-5
+
+
+def test_small_d_wave32_fast_path_and_stream_binding() -> None:
+    """Verify D <= 128 8-row/CTA zero-barrier Wave32 fast path & explicit stream 0 binding."""
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=16.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+
+    rng = np.random.default_rng(2026)
+    try:
+        for M, D in ((13, 1), (13, 31), (16, 64), (64, 96), (25, 128), (17, 129)):
+            x = rng.standard_normal((M, D)).astype(np.float32) + 2.5
+            r = rng.standard_normal((M, D)).astype(np.float32) * 0.5
+            w = rng.uniform(0.5, 1.5, size=(D,)).astype(np.float32)
+            b = rng.standard_normal((D,)).astype(np.float32) * 0.25
+
+            yg_rms, rg_rms = ops.residual_rmsnorm(x, r, w, eps=1e-6, return_res=True)
+            yr_rms, rr_rms = ref_residual_rmsnorm(x, r, w, eps=1e-6)
+            assert float(np.max(np.abs(yg_rms - yr_rms))) < 2e-5, f"rmsnorm mismatch at M={M}, D={D}"
+            assert float(np.max(np.abs(rg_rms - rr_rms))) < 1e-6, f"rmsnorm res mismatch at M={M}, D={D}"
+
+            yg_ln, rg_ln = ops.residual_layernorm(x, r, w, b, eps=1e-5, return_res=True)
+            yr_ln, rr_ln = ref_residual_layernorm(x, r, w, b, eps=1e-5)
+            assert float(np.max(np.abs(yg_ln - yr_ln))) < 2e-5, f"layernorm mismatch at M={M}, D={D}"
+            assert float(np.max(np.abs(rg_ln - rr_ln))) < 1e-6, f"layernorm res mismatch at M={M}, D={D}"
+
+        for B, T, C, K, causal, add_res in (
+            (2, 7, 31, 3, True, True),
+            (4, 16, 96, 5, True, True),
+            (3, 11, 128, 7, False, True),
+            (2, 8, 129, 5, True, False),
+        ):
+            xs = rng.standard_normal((B, T, C)).astype(np.float32)
+            wd = rng.standard_normal((C, K)).astype(np.float32)
+            cb = rng.standard_normal((C,)).astype(np.float32)
+            lg = rng.uniform(0.5, 1.5, size=(C,)).astype(np.float32)
+            lb = rng.standard_normal((C,)).astype(np.float32)
+            yg = ops.dwconv1d_ln(xs, wd, cb, lg, lb, causal=causal, add_residual=add_res)
+            yr = ref_dwconv1d_ln(xs, wd, cb, lg, lb, causal=causal, add_residual=add_res)
+            assert float(np.max(np.abs(yg - yr))) < 2e-5, f"dwconv1d_ln mismatch at B={B},T={T},C={C}"
+
+        # Explicit default-stream 0 binding + execution + restore owned stream
+        s_owned = ops.get_stream()
+        assert s_owned != 0
+        ops.set_stream(0)
+        assert ops.get_stream() == 0
+        x0 = rng.standard_normal((16, 96)).astype(np.float32)
+        y0 = ops.residual_rmsnorm(x0)
+        y0_ref, _ = ref_residual_rmsnorm(x0)
+        assert float(np.max(np.abs(y0 - y0_ref))) < 2e-5
+        ops.reset_stream()
+        assert ops.get_stream() == s_owned
+    finally:
+        ops.close()
+
+
+def test_stateful_and_multicta_linear_scan_gpu() -> None:
+    """Verify O(1) T=1 streaming, chunked BPTT, and 2-pass multi-CTA O(log T) linear scan."""
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=32.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+
+    rng = np.random.default_rng(9001)
+    try:
+        # 1. Exact O(1) T=1 streaming step-by-step == full sequence
+        B, D, T = 2, 64, 37
+        a = rng.uniform(0.5, 0.96, size=(B, D, T)).astype(np.float32)
+        b = rng.standard_normal((B, D, T)).astype(np.float32) * 0.2
+        h_init = rng.standard_normal((B, D)).astype(np.float32) * 0.5
+        ref_h, ref_f = ref_linear_scan_stateful(a, b, h_init, return_final=True, channel_first=True)
+
+        h_state = h_init.copy()
+        steps = []
+        for t in range(T):
+            ht, h_state = ops.linear_scan_stateful(
+                a[:, :, t : t + 1], b[:, :, t : t + 1], h_state, return_final=True, channel_first=True
+            )
+            steps.append(ht)
+        stream_h = np.concatenate(steps, axis=2)
+        assert float(np.max(np.abs(stream_h - ref_h))) < 2e-5
+        assert float(np.max(np.abs(h_state - ref_f))) < 2e-5
+
+        # 2. Chunked BPTT equivalence in both layouts
+        a_full = rng.uniform(0.5, 0.95, size=(3, 48, 132)).astype(np.float32)
+        b_full = rng.standard_normal((3, 48, 132)).astype(np.float32) * 0.2
+        h0 = rng.standard_normal((3, 48)).astype(np.float32) * 0.3
+        for cf in (True, False):
+            af = a_full if cf else np.ascontiguousarray(np.transpose(a_full, (0, 2, 1)))
+            bf = b_full if cf else np.ascontiguousarray(np.transpose(b_full, (0, 2, 1)))
+            hr, hrf = ref_linear_scan_stateful(af, bf, h0, return_final=True, channel_first=cf)
+            if cf:
+                c1, hm = ops.linear_scan_stateful(af[:, :, :53], bf[:, :, :53], h0, return_final=True, channel_first=True)
+                c2, hf = ops.linear_scan_stateful(af[:, :, 53:], bf[:, :, 53:], hm, return_final=True, channel_first=True)
+                cat = np.concatenate([c1, c2], axis=2)
+            else:
+                c1, hm = ops.linear_scan_stateful(af[:, :53, :], bf[:, :53, :], h0, return_final=True, channel_first=False)
+                c2, hf = ops.linear_scan_stateful(af[:, 53:, :], bf[:, 53:, :], hm, return_final=True, channel_first=False)
+                cat = np.concatenate([c1, c2], axis=1)
+            assert float(np.max(np.abs(cat - hr))) < 1e-4
+            assert float(np.max(np.abs(hf - hrf))) < 1e-4
+
+        # 3. 2-pass multi-CTA O(log T) scan across tail, boundary, and long contexts
+        for T_long in (17, 1024, 1025, 4096, 16384):
+            a_l = rng.uniform(0.5, 0.96, size=(1, 32, T_long)).astype(np.float32)
+            b_l = rng.standard_normal((1, 32, T_long)).astype(np.float32) * 0.15
+            hi_l = rng.standard_normal((1, 32)).astype(np.float32) * 0.4
+            hg_mc, hf_mc = ops.linear_scan_stateful(
+                a_l, b_l, hi_l, return_final=True, channel_first=True, multi_cta=True
+            )
+            hr_mc, hrf_mc = ref_linear_scan_stateful(a_l, b_l, hi_l, return_final=True, channel_first=True)
+            assert float(np.max(np.abs(hg_mc - hr_mc))) < 1e-4, f"multi_cta mismatch at T={T_long}"
+            assert float(np.max(np.abs(hf_mc - hrf_mc))) < 1e-4, f"multi_cta h_final mismatch at T={T_long}"
+
+        # 4. Auto-dispatch multi-CTA inside ops.linear_scan
+        a_auto = rng.uniform(0.5, 0.96, size=(1, 64, 4096)).astype(np.float32)
+        b_auto = rng.standard_normal((1, 64, 4096)).astype(np.float32) * 0.15
+        hg_auto = ops.linear_scan(a_auto, b_auto, channel_first=True)
+        hr_auto = ref_linear_scan(a_auto, b_auto, channel_first=True)
+        assert float(np.max(np.abs(hg_auto - hr_auto))) < 1e-4
+    finally:
+        ops.close()
+
+
+def test_prefix_scan_and_radix_bucket_gpu() -> None:
+    """Verify O(log N) Blelloch prefix scan and O(N + K) counting-radix bucketing on live GPU."""
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=16.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+
+    rng = np.random.default_rng(4242)
+    try:
+        for N in (1, 7, 32, 256, 513, 1024):
+            vals = rng.integers(0, 500, size=(N,), dtype=np.uint32)
+            pg, tg = ops.prefix_scan_u32(vals, return_total=True)
+            pr, tr = ref_prefix_scan_u32(vals, return_total=True)
+            assert np.array_equal(pg, pr), f"prefix_scan mismatch at N={N}"
+            assert tg == tr, f"prefix_scan total mismatch at N={N}"
+
+        for N, nb, shift, mask, with_vals in (
+            (1, 256, 0, 0xFF, False),
+            (257, 256, 0, 0xFF, True),
+            (16384, 256, 0, 0xFF, True),
+            (4096, 16, 8, 0xF, True),
+            (4096, 256, 0, 0xFF, False),
+        ):
+            keys = rng.integers(0, 2**20, size=(N,), dtype=np.uint32)
+            vals = np.arange(N, dtype=np.uint32) if with_vals else None
+            res_g = ops.radix_bucket(keys, vals, num_buckets=nb, shift=shift, mask=mask)
+            res_r = ref_radix_bucket(keys, vals, num_buckets=nb, shift=shift, mask=mask)
+            assert np.array_equal(res_g["counts"], res_r["counts"])
+            assert np.array_equal(res_g["offsets"], res_r["offsets"])
+
+            ko = res_g["keys"]
+            vo = res_g["values"]
+            buckets_out = (ko >> np.uint32(shift)) & np.uint32(mask)
+            # Verify bucket partition monotonicity & exact range boundaries
+            for b_id in range(nb):
+                start = int(res_g["offsets"][b_id])
+                cnt = int(res_g["counts"][b_id])
+                if cnt > 0:
+                    assert np.all(buckets_out[start : start + cnt] == b_id)
+
+            if with_vals:
+                assert vo is not None
+                ord_in = np.lexsort((vals, keys))
+                ord_out = np.lexsort((vo, ko))
+                assert np.array_equal(keys[ord_in], ko[ord_out])
+                assert np.array_equal(vals[ord_in], vo[ord_out])
+            else:
+                assert vo is None
+                assert np.array_equal(np.sort(keys), np.sort(ko))
+    finally:
+        ops.close()
+
+
+def test_wave32_gemv_gpu() -> None:
+    """Verify zero-dependency coalesced Wave32 GEMV (float4 + odd-K tail + bias + all activations)."""
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=16.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+
+    rng = np.random.default_rng(7331)
+    try:
+        # 1D input vector [K] -> [N]
+        x1 = rng.standard_normal((128,)).astype(np.float32) * 0.5
+        w1 = rng.standard_normal((64, 128)).astype(np.float32) * 0.5
+        b1 = rng.standard_normal((64,)).astype(np.float32) * 0.2
+        y1_g = ops.wave32_gemv(x1, w1, b1, act=None)
+        y1_r = ref_wave32_gemv(x1, w1, b1, act=None)
+        assert y1_g.shape == (64,)
+        assert float(np.max(np.abs(y1_g - y1_r))) < 1e-4
+
+        # 2D shapes including float4 aligned & odd-K/odd-N scalar tails
+        for M, N, K in ((1, 64, 128), (4, 73, 512), (7, 19, 131), (1, 256, 1024)):
+            x = rng.standard_normal((M, K)).astype(np.float32) * 0.25
+            w = rng.standard_normal((N, K)).astype(np.float32) * 0.25
+            bias = rng.standard_normal((N,)).astype(np.float32) * 0.1
+            yg = ops.wave32_gemv(x, w, bias, act=None)
+            yr = ref_wave32_gemv(x, w, bias, act=None)
+            assert float(np.max(np.abs(yg - yr))) < 2e-4, f"wave32_gemv linear mismatch at ({M},{N},{K})"
+
+            yg_nb = ops.wave32_gemv(x, w, None, act=None)
+            yr_nb = ref_wave32_gemv(x, w, None, act=None)
+            assert float(np.max(np.abs(yg_nb - yr_nb))) < 2e-4
+
+        # All 5 fused activations
+        x = rng.standard_normal((4, 256)).astype(np.float32) * 0.3
+        w = rng.standard_normal((64, 256)).astype(np.float32) * 0.3
+        bias = rng.standard_normal((64,)).astype(np.float32) * 0.1
+        for act in ("gelu", "silu", "safe_softplus", "relu", "elu"):
+            yg = ops.wave32_gemv(x, w, bias, act=act)
+            yr = ref_wave32_gemv(x, w, bias, act=act)
+            assert float(np.max(np.abs(yg - yr))) < 2e-4, f"wave32_gemv act={act} mismatch"
     finally:
         ops.close()

@@ -23,6 +23,7 @@ struct ChronoVMCtx {
     gpu_sim::GpuArchTuning arch_tun{};
     std::string backend_name;
     std::string device_name;
+    void* owned_stream = nullptr;
     void* stream = nullptr;
     void* mod = nullptr;
     void* ev_start = nullptr;
@@ -50,7 +51,7 @@ struct ChronoVMCtx {
             if (ev_start)       gpu->event_destroy(ev_start);
             if (ev_end)         gpu->event_destroy(ev_end);
             if (mod)            gpu->unload_module(mod);
-            if (stream)         gpu->destroy_stream(stream);
+            if (owned_stream)   gpu->destroy_stream(owned_stream);
         }
     }
 };
@@ -76,7 +77,8 @@ HS_EXPORT void* cvm_create(const char* backend, int device_id, const char* modul
     ctx->arch_tun = gpu_sim::query_arch_tuning(ctx->dev_prof, ctx->gpu->l2_cache_bytes());
     ctx->pinned.attach(ctx->gpu.get());
 
-    if (!ctx->gpu->create_stream(ctx->stream)) return nullptr;
+    if (!ctx->gpu->create_stream(ctx->owned_stream)) return nullptr;
+    ctx->stream = ctx->owned_stream;
     if (!ctx->gpu->load_module(module_path, ctx->mod)) {
         std::fprintf(stderr, "[cvm_create] Failed to load GPU module: %s\n", module_path);
         return nullptr;
@@ -100,6 +102,28 @@ HS_EXPORT void* cvm_create(const char* backend, int device_id, const char* modul
 
 HS_EXPORT void cvm_destroy(void* handle) {
     delete static_cast<ChronoVMCtx*>(handle);
+}
+
+// Bind an external CUDA/HIP stream (passing ext_stream == 0 binds the external default stream nullptr/0).
+// Call cvm_reset_stream(handle) to restore ChronoVM's owned non-blocking stream.
+HS_EXPORT int cvm_set_stream(void* handle, uint64_t ext_stream) {
+    auto* ctx = static_cast<ChronoVMCtx*>(handle);
+    if (!ctx) return -1;
+    ctx->stream = cvm_ptr(ext_stream);
+    return 0;
+}
+
+HS_EXPORT int cvm_reset_stream(void* handle) {
+    auto* ctx = static_cast<ChronoVMCtx*>(handle);
+    if (!ctx) return -1;
+    ctx->stream = ctx->owned_stream;
+    return 0;
+}
+
+HS_EXPORT uint64_t cvm_get_stream(void* handle) {
+    auto* ctx = static_cast<ChronoVMCtx*>(handle);
+    if (!ctx || !ctx->stream) return 0ull;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->stream));
 }
 
 HS_EXPORT int cvm_sync(void* handle) {

@@ -62,12 +62,16 @@ from .ml_ops import (
     ref_kron_fwht64,
     ref_linear_scan,
     ref_linear_scan_bwd,
+    ref_linear_scan_stateful,
+    ref_prefix_scan_u32,
+    ref_radix_bucket,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
     ref_unpack_bitplane_bf16,
     ref_unpack_bitplane_fwht64_bf16,
     ref_unperm_bitpack,
+    ref_wave32_gemv,
 )
 from .pipeline import (
     AsyncLayerPipeline,
@@ -75,8 +79,11 @@ from .pipeline import (
     MemmapFP16Bank,
     PinnedRingPrefetcher,
     WddmSafetyReport,
+    WddmVramBudgetReport,
     check_wddm_directml_safety,
+    check_wddm_vram_budget,
     ensure_contiguous,
+    safe_cuda_available,
 )
 from .verify import ParityReport, run_ml_selftest, verify_against_torch
 from .vm import (
@@ -89,7 +96,7 @@ from .vm import (
     run_vm_program_ref,
 )
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "__version__",
@@ -114,8 +121,10 @@ __all__ = [
     "VmRefArena",
     "VmSlice",
     "WddmSafetyReport",
+    "WddmVramBudgetReport",
     "build_native",
     "check_wddm_directml_safety",
+    "check_wddm_vram_budget",
     "cvm_native_available",
     "detect_apple_gpu_family",
     "detect_build_backend",
@@ -139,17 +148,22 @@ __all__ = [
     "ref_kron_fwht64",
     "ref_linear_scan",
     "ref_linear_scan_bwd",
+    "ref_linear_scan_stateful",
+    "ref_prefix_scan_u32",
+    "ref_radix_bucket",
     "ref_residual_layernorm",
     "ref_residual_rmsnorm",
     "ref_scale_orient_1pass",
     "ref_unpack_bitplane_bf16",
     "ref_unpack_bitplane_fwht64_bf16",
     "ref_unperm_bitpack",
+    "ref_wave32_gemv",
     "resolve_cuda_ptx_fallback_arch",
     "resolve_gpu_module",
     "run_ml_selftest",
     "run_vm_program_ref",
     "run_vulkan_compute_selftest",
+    "safe_cuda_available",
     "safe_softplus",
     "save_gemm_autotune_cache",
     "shared_lib_path",

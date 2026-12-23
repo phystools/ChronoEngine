@@ -320,3 +320,117 @@ def test_chrono_vm_gpu_single_launch_vs_8_launches_latency() -> None:
         assert med_sep_gpu >= 0.0
     finally:
         vm.close()
+
+
+def test_chrono_vm_stream_binding() -> None:
+    """Verify ChronoVM set_stream(0) binds default stream 0 and reset_stream() restores owned stream."""
+    vm = _try_open_vm(arena_mb=8.0)
+    try:
+        s_owned = vm.get_stream()
+        assert s_owned != 0
+        vm.set_stream(0)
+        assert vm.get_stream() == 0
+
+        M, D = 16, 128
+        ref_arena = VmRefArena(4 * 1024 * 1024)
+        rng = np.random.default_rng(55)
+        x = rng.standard_normal((M, D)).astype(np.float32)
+        b = rng.standard_normal((D,)).astype(np.float32) * 0.2
+
+        sx_g = vm.alloc_slice((M, D), np.float32)
+        sb_g = vm.alloc_slice((D,), np.float32)
+        sy_g = vm.alloc_slice((M, D), np.float32)
+        sx_r = ref_arena.alloc_slice((M, D), np.float32)
+        sb_r = ref_arena.alloc_slice((D,), np.float32)
+        sy_r = ref_arena.alloc_slice((M, D), np.float32)
+
+        vm.upload_pinned(x, sx_g)
+        vm.upload_pinned(b, sb_g)
+        ref_arena.upload(x, sx_r)
+        ref_arena.upload(b, sb_r)
+
+        prog_g = VmProgram().rmsnorm(sx_g, sy_g).bias_act(sy_g, sy_g, bias=sb_g, act="silu")
+        prog_r = VmProgram().rmsnorm(sx_r, sy_r).bias_act(sy_r, sy_r, bias=sb_r, act="silu")
+        vm.upload_program(prog_g)
+        vm.execute(M=M, max_blocks=16, sync=True)
+        run_vm_program_ref(ref_arena, prog_r)
+        assert float(np.max(np.abs(vm.download_pinned(sy_g) - ref_arena.download(sy_r)))) < 2e-5
+
+        vm.reset_stream()
+        assert vm.get_stream() == s_owned
+    finally:
+        vm.close()
+
+
+@pytest.mark.parametrize("num_ops", [16, 64, 72])
+def test_chrono_vm_v2_lds_hoist_and_streaming_fallback(num_ops: int) -> None:
+    """Verify ChronoVM v2 bytecode LDS hoisting (<= 64 ops, 0 inter-op barriers, back-to-back reductions)
+    and seamless streaming fallback (> 64 ops) against exact reference interpreter."""
+    vm = _try_open_vm(arena_mb=16.0)
+    try:
+        M, D = 64, 256
+        ref_arena = VmRefArena(16 * 1024 * 1024)
+        rng = np.random.default_rng(1000 + num_ops)
+        x = rng.standard_normal((M, D)).astype(np.float32)
+        res = rng.standard_normal((M, D)).astype(np.float32) * 0.15
+        w = rng.uniform(0.8, 1.2, size=(D,)).astype(np.float32)
+        bias = rng.standard_normal((D,)).astype(np.float32) * 0.1
+
+        def _setup(ar: Any) -> tuple[VmProgram, VmSlice, VmSlice]:
+            sx = ar.alloc_slice((M, D), np.float32)
+            sr = ar.alloc_slice((M, D), np.float32)
+            sw = ar.alloc_slice((D,), np.float32)
+            sb = ar.alloc_slice((D,), np.float32)
+            s0 = ar.alloc_slice((M, D), np.float32)
+            s1 = ar.alloc_slice((M, D), np.float32)
+            ssc = ar.alloc_slice((M,), np.float32)
+            if isinstance(ar, ChronoVM):
+                ar.upload_pinned(x, sx, sync=False)
+                ar.upload_pinned(res, sr, sync=False)
+                ar.upload_pinned(w, sw, sync=False)
+                ar.upload_pinned(bias, sb, sync=False)
+            else:
+                ar.upload(x, sx)
+                ar.upload(res, sr)
+                ar.upload(w, sw)
+                ar.upload(bias, sb)
+
+            prog = VmProgram()
+            cur, nxt = sx, s0
+            for idx in range(num_ops):
+                kind = idx % 8
+                if kind == 0:
+                    prog.residual_add(cur, sr, nxt)
+                elif kind == 1:
+                    prog.rmsnorm(cur, nxt, weight=sw, eps=1e-6)
+                elif kind == 2:
+                    # Immediate back-to-back reduction stresses race-free s_red[9]!
+                    prog.layernorm(cur, nxt, gamma=sw, beta=sb, eps=1e-5)
+                elif kind == 3:
+                    prog.scale_orient(cur, nxt, aux=ssc, eps=1e-8)
+                elif kind == 4:
+                    prog.bias_act(cur, nxt, bias=sb, act="gelu")
+                elif kind == 5:
+                    prog.fwht64(cur, nxt, normalize=True)
+                elif kind == 6:
+                    prog.axpby(cur, sr, nxt, alpha=0.85, beta=0.15)
+                else:
+                    prog.vec_fma(cur, sw, sb, nxt, b_1d=True, c_1d=True)
+                cur = nxt
+                nxt = s1 if cur == s0 else s0
+            return prog, cur, ssc
+
+        prog_g, out_g, sc_g = _setup(vm)
+        prog_r, out_r, sc_r = _setup(ref_arena)
+        assert len(prog_g) == num_ops
+
+        vm.upload_program(prog_g, append_halt=True)
+        vm.execute(M=M, max_blocks=64, sync=True)
+        run_vm_program_ref(ref_arena, prog_r)
+
+        diff_out = float(np.max(np.abs(vm.download_pinned(out_g) - ref_arena.download(out_r))))
+        diff_sc = float(np.max(np.abs(vm.download_pinned(sc_g) - ref_arena.download(sc_r))))
+        assert diff_out < 5e-5, f"ChronoVM v2 num_ops={num_ops}: out max_abs_diff={diff_out:.3e}"
+        assert diff_sc < 5e-5, f"ChronoVM v2 num_ops={num_ops}: scales max_abs_diff={diff_sc:.3e}"
+    finally:
+        vm.close()

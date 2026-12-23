@@ -583,10 +583,73 @@ class ChronoDropInShim:
     def cu_stream_synchronize(self, stream: int = 0) -> None:
         self._check(int(self.cdll.cuStreamSynchronize(c_void_p(stream))), "cuStreamSynchronize")
 
+    def cu_ctx_synchronize(self) -> None:
+        self._check(int(self.cdll.cuCtxSynchronize()), "cuCtxSynchronize")
+
+    def cu_event_create(self, flags: int = 0) -> int:
+        ev = c_void_p(0)
+        self._check(int(self.cdll.cuEventCreate(byref(ev), c_uint(flags))), "cuEventCreate")
+        return int(ev.value or 0)
+
+    def cu_event_destroy(self, event: int) -> None:
+        self._check(int(self.cdll.cuEventDestroy_v2(c_void_p(event))), "cuEventDestroy_v2")
+
+    def cu_event_record(self, event: int, stream: int = 0) -> None:
+        self._check(int(self.cdll.cuEventRecord(c_void_p(event), c_void_p(stream))), "cuEventRecord")
+
+    def cu_event_synchronize(self, event: int) -> None:
+        self._check(int(self.cdll.cuEventSynchronize(c_void_p(event))), "cuEventSynchronize")
+
+    def cu_event_elapsed_time(self, start_event: int, stop_event: int) -> float:
+        ms = c_float(0.0)
+        self._check(
+            int(self.cdll.cuEventElapsedTime(byref(ms), c_void_p(start_event), c_void_p(stop_event))),
+            "cuEventElapsedTime",
+        )
+        return float(ms.value)
+
+    def cu_mem_alloc_host(self, nbytes: int) -> int:
+        p = c_void_p(0)
+        self._check(int(self.cdll.cuMemAllocHost_v2(byref(p), c_size_t(nbytes))), "cuMemAllocHost_v2")
+        return int(p.value or 0)
+
+    def cu_mem_free_host(self, hptr: int) -> None:
+        self._check(int(self.cdll.cuMemFreeHost(c_void_p(hptr))), "cuMemFreeHost")
+
+    def cu_memcpy_htod_async(self, dst_dev: int, src_host_ptr: int, nbytes: int, stream: int = 0) -> None:
+        self._check(
+            int(
+                self.cdll.cuMemcpyHtoDAsync_v2(
+                    c_uint64(dst_dev), c_void_p(src_host_ptr), c_size_t(nbytes), c_void_p(stream)
+                )
+            ),
+            "cuMemcpyHtoDAsync_v2",
+        )
+
+    def cu_memcpy_dtoh_async(self, dst_host_ptr: int, src_dev: int, nbytes: int, stream: int = 0) -> None:
+        self._check(
+            int(
+                self.cdll.cuMemcpyDtoHAsync_v2(
+                    c_void_p(dst_host_ptr), c_uint64(src_dev), c_size_t(nbytes), c_void_p(stream)
+                )
+            ),
+            "cuMemcpyDtoHAsync_v2",
+        )
+
+    def cu_memcpy_dtod_async(self, dst_dev: int, src_dev: int, nbytes: int, stream: int = 0) -> None:
+        self._check(
+            int(
+                self.cdll.cuMemcpyDtoDAsync_v2(
+                    c_uint64(dst_dev), c_uint64(src_dev), c_size_t(nbytes), c_void_p(stream)
+                )
+            ),
+            "cuMemcpyDtoDAsync_v2",
+        )
+
     def flush_stream(self, stream: int = 0) -> None:
         self._check(int(self.cdll.chrono_shim_flush_stream(c_void_p(stream))), "chrono_shim_flush_stream")
 
-    def cu_module_load_ptx(self, ptx_source: str, block_size: int = 256) -> int:
+    def cu_module_load_ptx(self, ptx_source: str, block_size: int | tuple[int, int, int] = 256) -> int:
         """Load raw NVIDIA PTX source on EITHER NVIDIA CUDA or AMD RDNA2 (via zero-compiler PTX->RDNA2)!"""
         info = self.backend_info()
         if not info.initialized:

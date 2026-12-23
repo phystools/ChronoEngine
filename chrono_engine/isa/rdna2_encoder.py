@@ -481,6 +481,14 @@ class Rdna2Assembler:
         """Reciprocal square root `1.0 / sqrt(src0)` (`v_rsq_f32_e32`)."""
         self._vop1(0x2E, vdst, src0)
 
+    def v_sin_f32(self, vdst: int, src0: int) -> None:
+        """Hardware sine `sin(2*pi*src0)` (`v_sin_f32_e32`, verified vs hiprtc gfx1032)."""
+        self._vop1(0x35, vdst, src0)
+
+    def v_cos_f32(self, vdst: int, src0: int) -> None:
+        """Hardware cosine `cos(2*pi*src0)` (`v_cos_f32_e32`, verified vs hiprtc gfx1032)."""
+        self._vop1(0x36, vdst, src0)
+
     def v_not_b32(self, vdst: int, src0: int) -> None:
         self._vop1(0x37, vdst, src0)
 
@@ -516,6 +524,10 @@ class Rdna2Assembler:
 
     def v_lshrrev_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._vop2(22, vdst, src0, vsrc1, literal)
+
+    def v_ashrrev_i32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        """Arithmetic signed right shift `vsrc1 >> src0` (`v_ashrrev_i32_e32`, verified vs hiprtc gfx1032)."""
+        self._vop2(24, vdst, src0, vsrc1, literal)
 
     def v_lshlrev_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._vop2(26, vdst, src0, vsrc1, literal)
@@ -578,6 +590,24 @@ class Rdna2Assembler:
     def v_cmp_neq_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
         self._vop3(0x00D, sdst, src0, src1, 0, 0)
 
+    def v_cmp_lt_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x081, sdst, src0, src1, 0, 0)
+
+    def v_cmp_eq_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x082, sdst, src0, src1, 0, 0)
+
+    def v_cmp_le_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x083, sdst, src0, src1, 0, 0)
+
+    def v_cmp_gt_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x084, sdst, src0, src1, 0, 0)
+
+    def v_cmp_ne_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x085, sdst, src0, src1, 0, 0)
+
+    def v_cmp_ge_i32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x086, sdst, src0, src1, 0, 0)
+
     def v_cmp_lt_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
         self._vop3(0x0C1, sdst, src0, src1, 0, 0)
 
@@ -637,6 +667,18 @@ class Rdna2Assembler:
         dw1 = ((vdata & 0xFF) << 8) | (vaddr & 0xFF)
         self._emit64(dw0, dw1)
 
+    def ds_read_b64(self, vdst_pair: int, vaddr: int, offset: int = 0) -> None:
+        """Read 64-bit pair from LDS (`ds_read_b64 v[d:d+1], vaddr offset:imm16`, verified vs hiprtc)."""
+        dw0 = 0xD9D80000 | (offset & 0xFFFF)
+        dw1 = ((vdst_pair & 0xFF) << 24) | (vaddr & 0xFF)
+        self._emit64(dw0, dw1)
+
+    def ds_write_b64(self, vaddr: int, vdata_pair: int, offset: int = 0) -> None:
+        """Write 64-bit pair to LDS (`ds_write_b64 vaddr, v[d:d+1] offset:imm16`, verified vs hiprtc)."""
+        dw0 = 0xD9340000 | (offset & 0xFFFF)
+        dw1 = ((vdata_pair & 0xFF) << 8) | (vaddr & 0xFF)
+        self._emit64(dw0, dw1)
+
     def ds_bpermute_b32(self, vdst: int, vaddr_bytes: int, vdata: int) -> None:
         """Wave32 arbitrary cross-lane read (`vdst[i] = vdata[vaddr_bytes[i] >> 2]`, 0 B LDS)."""
         dw0 = 0xDACC0000
@@ -670,11 +712,19 @@ class Rdna2Assembler:
         dw1 = ((vdst & 0xFF) << 24) | ((saddr & 0x7F) << 16) | ((vdata & 0xFF) << 8) | (vaddr & 0xFF)
         self._emit64(dw0, dw1)
 
+    def global_load_ubyte(self, vdst: int, vaddr_pair: int, offset: int = 0) -> None:
+        """Zero-extending 8-bit global load (`global_load_ubyte`, verified vs hiprtc gfx1032)."""
+        self._global_mem(8, vaddr_pair, vdst=vdst, offset=offset)
+
     def global_load_ushort(self, vdst: int, vaddr_pair: int, offset: int = 0) -> None:
         self._global_mem(10, vaddr_pair, vdst=vdst, offset=offset)
 
     def global_load_dword(self, vdst: int, vaddr_pair: int, offset: int = 0) -> None:
         self._global_mem(12, vaddr_pair, vdst=vdst, offset=offset)
+
+    def global_store_byte(self, vaddr_pair: int, vdata: int, offset: int = 0) -> None:
+        """8-bit global store (`global_store_byte`, verified vs hiprtc gfx1032)."""
+        self._global_mem(24, vaddr_pair, vdata=vdata, offset=offset)
 
     def global_store_short(self, vaddr_pair: int, vdata: int, offset: int = 0) -> None:
         self._global_mem(26, vaddr_pair, vdata=vdata, offset=offset)
@@ -744,6 +794,7 @@ class Rdna2KernelSpec:
     enable_workgroup_id_x: bool = True
     enable_workgroup_id_y: bool = False
     enable_workgroup_id_z: bool = False
+    tidig_comp_cnt: int = 0  # 0: v0=tx; 1: v0=tx,v1=ty; 2: v0=tx,v1=ty,v2=tz (RDNA2 GFX10 ABI)
     kernarg_align: int = 8
 
     def pack_kernel_descriptor(self, entry_byte_offset: int) -> bytes:
@@ -755,13 +806,14 @@ class Rdna2KernelSpec:
         #   ieee_mode(23) | dx10_clamp(21) | denorm_16_64=3(19:18) | denorm_32=3(17:16)
         rsrc1 = 0xE0AF0000 | vgpr_gran
         # COMPUTE_PGM_RSRC2:
-        #   user_sgpr_count[5:1], workgroup_id_x(7), y(8), z(9), lds_size[24:15]
+        #   user_sgpr_count[5:1], workgroup_id_x(7), y(8), z(9), tidig_comp_cnt[12:11], lds_size[24:15]
         lds_blocks = (self.group_segment_fixed_size + 511) // 512 if self.group_segment_fixed_size > 0 else 0
         rsrc2 = (
             ((self.user_sgpr_count & 0x1F) << 1)
             | ((1 if self.enable_workgroup_id_x else 0) << 7)
             | ((1 if self.enable_workgroup_id_y else 0) << 8)
             | ((1 if self.enable_workgroup_id_z else 0) << 9)
+            | ((self.tidig_comp_cnt & 0x3) << 11)
             | ((lds_blocks & 0x1FF) << 15)
         )
         rsrc3 = 0

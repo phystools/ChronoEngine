@@ -11,6 +11,10 @@ Modules:
     runner (`AmdgpuIsaRunner`).
   - `ptx_asm`: Direct NVIDIA PTX 8.x (`sm_75..sm_120`, zero `nvcc`) emitter and
     structural PTX syntax/ABI validator.
+  - `ptx_emitter`: Silicon-tuned NVIDIA PTX 8.x ML/AI microkernel emitters
+    (`linear_scan`, `radix_hist`, `wave32_gemv`, `unpack_bf16_prmt`, `mma_m16n8k16_f16_f32`).
+  - `nvidia_sass_probe`: Primary-source verified CUDA 12.9 (`sm_75..sm_120`)
+    PTX -> SASS opcode tuning tables and offline `ptxas`/`cuobjdump` probe utilities.
 """
 
 from __future__ import annotations
@@ -28,6 +32,23 @@ from .amdgpu_asm import (
     ref_dot2_gemv_f16,
     ref_fwht64_f32,
 )
+from .nvidia_sass_probe import (
+    NVIDIA_SASS_OPCODE_TABLE,
+    SUPPORTED_NVIDIA_ARCHS,
+    VERIFIED_KERNEL_COMPILE_STATS,
+    VERIFIED_TOOLKIT_VERSION,
+    NvidiaArchOpcodeProfile,
+    NvidiaToolchainInfo,
+    PtxasKernelStats,
+    SassCompileResult,
+    SassOpcodeEntry,
+    compile_ptx_to_sass,
+    extract_sass_opcodes,
+    get_arch_opcode_profile,
+    list_supported_nvidia_archs,
+    parse_ptxas_stats,
+    probe_local_nvidia_toolchain,
+)
 from .ptx_asm import (
     PtxKernelSpec,
     PtxValidationResult,
@@ -37,6 +58,14 @@ from .ptx_asm import (
     emit_ptx_unperm_bitpack_u32,
     emit_ptx_vec_fma_f32,
     validate_ptx_syntax,
+)
+from .ptx_emitter import (
+    emit_ptx_linear_scan_f32,
+    emit_ptx_mma_m16n8k16_f16_f32,
+    emit_ptx_radix_hist_u32,
+    emit_ptx_tuned_module,
+    emit_ptx_unpack_bf16_prmt,
+    emit_ptx_wave32_gemv_f32,
 )
 from .ptx_to_rdna2 import (
     PtxEntryIR,
@@ -110,9 +139,31 @@ __all__ = [
     "PtxKernelSpec",
     "PtxValidationResult",
     "emit_ptx_fwht64_f32",
+    "emit_ptx_linear_scan_f32",
     "emit_ptx_mma_m16n8k16_f16",
+    "emit_ptx_mma_m16n8k16_f16_f32",
     "emit_ptx_module",
+    "emit_ptx_radix_hist_u32",
+    "emit_ptx_tuned_module",
+    "emit_ptx_unpack_bf16_prmt",
     "emit_ptx_unperm_bitpack_u32",
     "emit_ptx_vec_fma_f32",
+    "emit_ptx_wave32_gemv_f32",
     "validate_ptx_syntax",
+    # Primary-source verified NVIDIA SASS probe & SM arch profiles
+    "NVIDIA_SASS_OPCODE_TABLE",
+    "NvidiaArchOpcodeProfile",
+    "NvidiaToolchainInfo",
+    "PtxasKernelStats",
+    "SUPPORTED_NVIDIA_ARCHS",
+    "SassCompileResult",
+    "SassOpcodeEntry",
+    "VERIFIED_KERNEL_COMPILE_STATS",
+    "VERIFIED_TOOLKIT_VERSION",
+    "compile_ptx_to_sass",
+    "extract_sass_opcodes",
+    "get_arch_opcode_profile",
+    "list_supported_nvidia_archs",
+    "parse_ptxas_stats",
+    "probe_local_nvidia_toolchain",
 ]

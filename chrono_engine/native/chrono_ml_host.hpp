@@ -45,15 +45,26 @@ struct ChronoMLCtx {
     void* k_sparse_trail = nullptr;
     void* k_linear_scan_bwd = nullptr;
     void* k_unpack_fwht64 = nullptr;
+    void* k_linear_scan_stateful = nullptr;
+    void* k_linear_scan_chunk_reduce = nullptr;
+    void* k_linear_scan_chunk_apply = nullptr;
+    void* k_radix_hist = nullptr;
+    void* k_prefix_scan = nullptr;
+    void* k_radix_scatter = nullptr;
+    void* k_wave32_gemv = nullptr;
+
+    void*  d_scan_scratch = nullptr;
+    size_t scan_scratch_bytes = 0u;
 
     ~ChronoMLCtx() {
         pinned.release();
         arena.release();
         if (gpu) {
-            if (ev_start) gpu->event_destroy(ev_start);
-            if (ev_end)   gpu->event_destroy(ev_end);
-            if (mod)          gpu->unload_module(mod);
-            if (owned_stream) gpu->destroy_stream(owned_stream);
+            if (d_scan_scratch) gpu->free_dev(d_scan_scratch);
+            if (ev_start)       gpu->event_destroy(ev_start);
+            if (ev_end)         gpu->event_destroy(ev_end);
+            if (mod)            gpu->unload_module(mod);
+            if (owned_stream)   gpu->destroy_stream(owned_stream);
         }
     }
 };
@@ -82,6 +93,64 @@ inline bool cml_end_sync(ChronoMLCtx* ctx, int sync) {
         }
     }
     return true;
+}
+
+inline bool cml_ensure_scan_scratch(ChronoMLCtx* ctx, size_t need_bytes) {
+    if (ctx->d_scan_scratch && ctx->scan_scratch_bytes >= need_bytes) return true;
+    if (ctx->d_scan_scratch) {
+        ctx->gpu->sync_stream(ctx->stream);
+        ctx->gpu->free_dev(ctx->d_scan_scratch);
+        ctx->d_scan_scratch = nullptr;
+        ctx->scan_scratch_bytes = 0u;
+    }
+    const size_t alloc_bytes = ((need_bytes + 4095u) / 4096u) * 4096u;
+    if (!ctx->gpu->malloc_dev(ctx->d_scan_scratch, alloc_bytes)) return false;
+    ctx->scan_scratch_bytes = alloc_bytes;
+    return true;
+}
+
+inline bool cml_launch_linear_scan_multicta(
+    ChronoMLCtx* ctx,
+    void* a, void* b, void* h_init, void* out_h, void* h_final,
+    uint32_t B_batch, uint32_t D, uint32_t T, int sync)
+{
+    if (!ctx->k_linear_scan_chunk_reduce || !ctx->k_linear_scan_chunk_apply || !ctx->k_linear_scan_stateful) {
+        return false;
+    }
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    uint32_t num_chunks = (T + 1023u) / 1024u;
+    const uint64_t total_blks = total_ch * static_cast<uint64_t>(num_chunks);
+    if (num_chunks == 0u || total_blks == 0ull || total_blks > 0x7FFFFFFFull) return false;
+
+    const size_t raw_bytes = static_cast<size_t>(total_blks) * sizeof(float);
+    const size_t seg_bytes = (raw_bytes + 255u) & ~size_t(255u);
+    if (!cml_ensure_scan_scratch(ctx, seg_bytes * 3u)) return false;
+
+    uint8_t* base = static_cast<uint8_t*>(ctx->d_scan_scratch);
+    void* chunk_a = base;
+    void* chunk_b = base + seg_bytes;
+    void* chunk_carry = base + seg_bytes * 2u;
+    void* null_p = nullptr;
+    uint32_t layout0 = 0u;
+    const uint32_t gx_chunks = static_cast<uint32_t>(total_blks);
+    const uint32_t gx_mid = (num_chunks > 1u)
+        ? static_cast<uint32_t>((total_ch + 7ull) / 8ull)
+        : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
+
+    cml_begin_time(ctx, sync != 0);
+    void* args1[] = {&a, &b, &null_p, &chunk_a, &chunk_b, &B_batch, &D, &T, &num_chunks};
+    if (!ctx->gpu->launch(ctx->k_linear_scan_chunk_reduce, gx_chunks, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args1)) {
+        return false;
+    }
+    void* args_mid[] = {&chunk_a, &chunk_b, &h_init, &chunk_carry, &null_p, &B_batch, &D, &num_chunks, &layout0};
+    if (!ctx->gpu->launch(ctx->k_linear_scan_stateful, gx_mid, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args_mid)) {
+        return false;
+    }
+    void* args2[] = {&a, &b, &h_init, &chunk_carry, &out_h, &h_final, &B_batch, &D, &T, &num_chunks};
+    if (!ctx->gpu->launch(ctx->k_linear_scan_chunk_apply, gx_chunks, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args2)) {
+        return false;
+    }
+    return cml_end_sync(ctx, sync);
 }
 
 } // namespace
@@ -128,9 +197,16 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
         ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_f32", ctx->k_linear_scan) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_sparse_trail_update_f32", ctx->k_sparse_trail) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_bwd_f32", ctx->k_linear_scan_bwd) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_ml_unpack_bitplane_fwht64_bf16", ctx->k_unpack_fwht64);
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_unpack_bitplane_fwht64_bf16", ctx->k_unpack_fwht64) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_stateful_f32", ctx->k_linear_scan_stateful) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_chunk_reduce_f32", ctx->k_linear_scan_chunk_reduce) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_chunk_apply_f32", ctx->k_linear_scan_chunk_apply) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_radix_hist_u32", ctx->k_radix_hist) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_prefix_scan_u32", ctx->k_prefix_scan) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_radix_scatter_u32", ctx->k_radix_scatter) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_wave32_gemv_f32", ctx->k_wave32_gemv);
     if (!ok) {
-        std::fprintf(stderr, "[cml_create] Missing one or more Chrono v4.2 ML kernels in module: %s\n", module_path);
+        std::fprintf(stderr, "[cml_create] Missing one or more Chrono v4.2.3 ML kernels in module: %s\n", module_path);
         return nullptr;
     }
     return ctx.release();
@@ -142,11 +218,19 @@ HS_EXPORT void cml_destroy(void* handle) {
 
 // Bind an external CUDA/HIP stream (e.g. torch.cuda.current_stream().cuda_stream) so
 // sync=False zero-copy GPU calls execute in-order on the caller's stream without stalls.
-// Passing ext_stream == 0 restores Chrono's owned non-blocking stream.
+// Passing ext_stream == 0 explicitly binds the external default stream (nullptr / 0).
+// Call cml_reset_stream(handle) to restore Chrono's owned non-blocking stream.
 HS_EXPORT int cml_set_stream(void* handle, uint64_t ext_stream) {
     auto* ctx = static_cast<ChronoMLCtx*>(handle);
     if (!ctx) return -1;
-    ctx->stream = ext_stream ? cml_ptr(ext_stream) : ctx->owned_stream;
+    ctx->stream = cml_ptr(ext_stream);
+    return 0;
+}
+
+HS_EXPORT int cml_reset_stream(void* handle) {
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx) return -1;
+    ctx->stream = ctx->owned_stream;
     return 0;
 }
 
@@ -267,8 +351,9 @@ HS_EXPORT int cml_residual_rmsnorm_f32(
     if (!ctx || !p_x || !p_y || M == 0u || D == 0u) return -1;
     void *x = cml_ptr(p_x), *res = cml_ptr(p_res), *w = cml_ptr(p_w), *y = cml_ptr(p_y), *ores = cml_ptr(p_out_res);
     void* args[] = {&x, &res, &w, &y, &ores, &M, &D, &eps};
+    const uint32_t gx = (D <= 128u) ? ((M + 7u) / 8u) : M;
     cml_begin_time(ctx, sync != 0);
-    if (!ctx->gpu->launch(ctx->k_res_rmsnorm, M, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    if (!ctx->gpu->launch(ctx->k_res_rmsnorm, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }
 
@@ -280,8 +365,9 @@ HS_EXPORT int cml_residual_layernorm_f32(
     if (!ctx || !p_x || !p_y || M == 0u || D == 0u) return -1;
     void *x = cml_ptr(p_x), *res = cml_ptr(p_res), *g = cml_ptr(p_g), *b = cml_ptr(p_b), *y = cml_ptr(p_y), *ores = cml_ptr(p_out_res);
     void* args[] = {&x, &res, &g, &b, &y, &ores, &M, &D, &eps};
+    const uint32_t gx = (D <= 128u) ? ((M + 7u) / 8u) : M;
     cml_begin_time(ctx, sync != 0);
-    if (!ctx->gpu->launch(ctx->k_res_layernorm, M, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    if (!ctx->gpu->launch(ctx->k_res_layernorm, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }
 
@@ -323,8 +409,10 @@ HS_EXPORT int cml_fused_dwconv1d_ln_f32(
     if (!ctx || !p_x || !p_w || !p_y || B == 0u || T == 0u || C == 0u || K == 0u) return -1;
     void *x = cml_ptr(p_x), *w = cml_ptr(p_w), *cb = cml_ptr(p_cb), *g = cml_ptr(p_g), *b = cml_ptr(p_b), *y = cml_ptr(p_y);
     void* args[] = {&x, &w, &cb, &g, &b, &y, &B, &T, &C, &K, &flags, &eps};
+    const uint32_t total_bt = B * T;
+    const uint32_t gx = (C <= 128u) ? ((total_bt + 7u) / 8u) : total_bt;
     cml_begin_time(ctx, sync != 0);
-    if (!ctx->gpu->launch(ctx->k_dwconv1d_ln, B * T, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    if (!ctx->gpu->launch(ctx->k_dwconv1d_ln, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }
 
@@ -466,10 +554,13 @@ HS_EXPORT int cml_linear_scan_f32(
     uint32_t B_batch, uint32_t D, uint32_t T, uint32_t layout, int sync)
 {
     auto* ctx = static_cast<ChronoMLCtx*>(handle);
-    if (!ctx || !ctx->k_linear_scan || B_batch == 0u || D == 0u || T == 0u) return -1;
+    if (!ctx || !ctx->k_linear_scan || !p_a || !p_b || !p_out || B_batch == 0u || D == 0u || T == 0u) return -1;
     void *a = cml_ptr(p_a), *b = cml_ptr(p_b), *o = cml_ptr(p_out);
-    void* args[] = {&a, &b, &o, &B_batch, &D, &T, &layout};
     const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    if (layout == 0u && T >= 2048u && total_ch < 2048ull) {
+        return cml_launch_linear_scan_multicta(ctx, a, b, nullptr, o, nullptr, B_batch, D, T, sync) ? 0 : -1;
+    }
+    void* args[] = {&a, &b, &o, &B_batch, &D, &T, &layout};
     const uint32_t gx = (layout == 0u)
         ? static_cast<uint32_t>((total_ch + 7ull) / 8ull)
         : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
@@ -551,5 +642,163 @@ HS_EXPORT int cml_unpack_bitplane_fwht64_bf16(
     const uint32_t gx = static_cast<uint32_t>((total_blks + 7ull) / 8ull);
     cml_begin_time(ctx, sync != 0);
     if (!ctx->gpu->launch(ctx->k_unpack_fwht64, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 17..19. Stateful O(1)-Streaming + 2-Pass Multi-CTA O(log T) Linear Scan ---
+
+HS_EXPORT int cml_linear_scan_multicta_f32(
+    void* handle,
+    uint64_t p_a, uint64_t p_b, uint64_t p_h_init, uint64_t p_out, uint64_t p_h_final,
+    uint32_t B_batch, uint32_t D, uint32_t T, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !p_a || !p_b || (!p_out && !p_h_final) || B_batch == 0u || D == 0u || T == 0u) return -1;
+    return cml_launch_linear_scan_multicta(
+        ctx, cml_ptr(p_a), cml_ptr(p_b), cml_ptr(p_h_init), cml_ptr(p_out), cml_ptr(p_h_final),
+        B_batch, D, T, sync) ? 0 : -1;
+}
+
+// multi_cta_mode: 0 = auto (multi-CTA when layout==0 && T>=2048 && B*D<2048),
+//                 1 = force multi-CTA (layout==0), -1 = force single-pass
+HS_EXPORT int cml_linear_scan_stateful_f32(
+    void* handle,
+    uint64_t p_a, uint64_t p_b, uint64_t p_h_init, uint64_t p_out, uint64_t p_h_final,
+    uint32_t B_batch, uint32_t D, uint32_t T, uint32_t layout, int multi_cta_mode, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_linear_scan_stateful || !p_a || !p_b || (!p_out && !p_h_final) ||
+        B_batch == 0u || D == 0u || T == 0u) return -1;
+    void *a = cml_ptr(p_a), *b = cml_ptr(p_b), *hi = cml_ptr(p_h_init);
+    void *o = cml_ptr(p_out), *hf = cml_ptr(p_h_final);
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    const bool use_multicta = (layout == 0u) && (
+        (multi_cta_mode > 0) || (multi_cta_mode == 0 && T >= 2048u && total_ch < 2048ull));
+    if (use_multicta) {
+        return cml_launch_linear_scan_multicta(ctx, a, b, hi, o, hf, B_batch, D, T, sync) ? 0 : -1;
+    }
+    void* args[] = {&a, &b, &hi, &o, &hf, &B_batch, &D, &T, &layout};
+    const uint32_t gx = (layout == 0u && T > 1u)
+        ? static_cast<uint32_t>((total_ch + 7ull) / 8ull)
+        : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_linear_scan_stateful, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 20..22. Native O(N + K) GPU Counting-Radix Bucketing & O(log N) Blelloch Prefix Scan ---
+
+HS_EXPORT int cml_radix_hist_u32(
+    void* handle,
+    uint64_t p_keys, uint64_t p_counts,
+    uint32_t N, uint32_t num_buckets, uint32_t shift, uint32_t mask, int zero_counts, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_radix_hist || !p_counts || num_buckets == 0u || num_buckets > 256u) return -1;
+    if (N > 0u && !p_keys) return -1;
+    void *keys = cml_ptr(p_keys), *counts = cml_ptr(p_counts);
+    cml_begin_time(ctx, sync != 0);
+    if (zero_counts) {
+        if (!ctx->gpu->memset_async(counts, 0, static_cast<size_t>(num_buckets) * sizeof(uint32_t), ctx->stream)) {
+            return -1;
+        }
+    }
+    if (N > 0u) {
+        uint32_t gx = (N + 1023u) / 1024u;
+        if (gx == 0u) gx = 1u;
+        if (gx > 512u) gx = 512u;
+        void* args[] = {&keys, &counts, &N, &num_buckets, &shift, &mask};
+        if (!ctx->gpu->launch(ctx->k_radix_hist, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_prefix_scan_u32(
+    void* handle,
+    uint64_t p_in, uint64_t p_out_prefix, uint64_t p_out_total,
+    uint32_t N, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_prefix_scan || N > 1024u) return -1;
+    if (N > 0u && (!p_in || !p_out_prefix)) return -1;
+    void *in_p = cml_ptr(p_in), *pre_p = cml_ptr(p_out_prefix), *tot_p = cml_ptr(p_out_total);
+    void* args[] = {&in_p, &pre_p, &tot_p, &N};
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_prefix_scan, 1u, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_radix_scatter_u32(
+    void* handle,
+    uint64_t p_keys_in, uint64_t p_vals_in, uint64_t p_cursors, uint64_t p_keys_out, uint64_t p_vals_out,
+    uint32_t N, uint32_t shift, uint32_t mask, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_radix_scatter || !p_cursors) return -1;
+    if (N > 0u && (!p_keys_in || !p_keys_out)) return -1;
+    void *ki = cml_ptr(p_keys_in), *vi = cml_ptr(p_vals_in), *cur = cml_ptr(p_cursors);
+    void *ko = cml_ptr(p_keys_out), *vo = cml_ptr(p_vals_out);
+    cml_begin_time(ctx, sync != 0);
+    if (N > 0u) {
+        const uint32_t gx = (N + 255u) / 256u;
+        void* args[] = {&ki, &vi, &cur, &ko, &vo, &N, &shift, &mask};
+        if (!ctx->gpu->launch(ctx->k_radix_scatter, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// Fused 1-call O(N + K) counting-radix bucketing driver (0 intermediate host syncs!)
+HS_EXPORT int cml_radix_bucket_u32(
+    void* handle,
+    uint64_t p_keys_in, uint64_t p_vals_in, uint64_t p_counts, uint64_t p_prefix, uint64_t p_cursors,
+    uint64_t p_keys_out, uint64_t p_vals_out,
+    uint32_t N, uint32_t num_buckets, uint32_t shift, uint32_t mask, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_radix_hist || !ctx->k_prefix_scan || !ctx->k_radix_scatter ||
+        !p_counts || !p_prefix || !p_cursors || num_buckets == 0u || num_buckets > 256u) return -1;
+    if (N > 0u && (!p_keys_in || !p_keys_out)) return -1;
+
+    void *ki = cml_ptr(p_keys_in), *vi = cml_ptr(p_vals_in);
+    void *cnt = cml_ptr(p_counts), *pre = cml_ptr(p_prefix), *cur = cml_ptr(p_cursors);
+    void *ko = cml_ptr(p_keys_out), *vo = cml_ptr(p_vals_out);
+    void *null_p = nullptr;
+    const size_t b_bytes = static_cast<size_t>(num_buckets) * sizeof(uint32_t);
+
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->memset_async(cnt, 0, b_bytes, ctx->stream)) return -1;
+    if (N > 0u) {
+        uint32_t gx_h = (N + 1023u) / 1024u;
+        if (gx_h == 0u) gx_h = 1u;
+        if (gx_h > 512u) gx_h = 512u;
+        void* hargs[] = {&ki, &cnt, &N, &num_buckets, &shift, &mask};
+        if (!ctx->gpu->launch(ctx->k_radix_hist, gx_h, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, hargs)) return -1;
+    }
+    void* pargs[] = {&cnt, &pre, &null_p, &num_buckets};
+    if (!ctx->gpu->launch(ctx->k_prefix_scan, 1u, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, pargs)) return -1;
+    if (!ctx->gpu->memcpy_d2d_async(cur, pre, b_bytes, ctx->stream)) return -1;
+    if (N > 0u) {
+        const uint32_t gx_s = (N + 255u) / 256u;
+        void* sargs[] = {&ki, &vi, &cur, &ko, &vo, &N, &shift, &mask};
+        if (!ctx->gpu->launch(ctx->k_radix_scatter, gx_s, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, sargs)) return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 23. Zero-Dependency Coalesced Wave32 Register-Input GEMV (+ Bias + Fused Act) ---
+
+HS_EXPORT int cml_wave32_gemv_f32(
+    void* handle,
+    uint64_t p_x, uint64_t p_w, uint64_t p_bias, uint64_t p_y,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t act_mode, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_wave32_gemv || !p_x || !p_w || !p_y || M == 0u || N == 0u || K == 0u) return -1;
+    void *x = cml_ptr(p_x), *w = cml_ptr(p_w), *bias = cml_ptr(p_bias), *y = cml_ptr(p_y);
+    void* args[] = {&x, &w, &bias, &y, &M, &N, &K, &act_mode};
+    const uint32_t gx = (N + 7u) / 8u;
+    const uint32_t gy = (M < 65535u) ? M : 65535u;
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_wave32_gemv, gx, gy, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }
