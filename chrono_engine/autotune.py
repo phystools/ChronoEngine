@@ -473,6 +473,7 @@ def get_recommended_gemm_tile(
     n: int,
     k: int,
     *,
+    cu_count: int | None = None,
     cache_path: Path | None = None,
 ) -> GemmTileConfig:
     """Look up persisted autotuned GEMM tile for `(arch, M, N, K)` or return silicon-tuned default."""
@@ -491,11 +492,15 @@ def get_recommended_gemm_tile(
             tflops_measured=float(c.get("tflops_measured", 0.0)),
         )
     # Architecture-specific analytical defaults (RDNA2 v_dot2c, RDNA3/4 WMMA, CUDA Tensor Core, Apple SIMDGroup)
+    # 12-CU APU gate (Pass 6): keep 64x64 tiles on <24 CU APUs when M < 768 (+11% measured on 680M B=2).
+    low_cu_small_m = (cu_count is not None and cu_count < 24 and int(m) < 768)
     if a.startswith("gfx103"):
         # RDNA2 (RX 6800S / Radeon 680M): 32KB Infinity-friendly tile + LDS pad=8 avoids bank conflicts
-        return GemmTileConfig(bm=64, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="v_dot2c_f32_f16")
+        bm = 64 if (low_cu_small_m or int(m) < 512 or a.startswith("gfx1035")) else 128
+        return GemmTileConfig(bm=bm, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="v_dot2c_f32_f16")
     if a.startswith(("gfx11", "gfx12")):
-        return GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="wmma_f16")
+        bm = 64 if low_cu_small_m else 128
+        return GemmTileConfig(bm=bm, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="wmma_f16")
     if a.startswith("gfx9"):
         return GemmTileConfig(bm=128, bn=128, bk=32, lds_pad=8, vec_width=4, isa_path="mfma_f16")
     if a.startswith("apple"):

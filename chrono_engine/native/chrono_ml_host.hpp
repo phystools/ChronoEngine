@@ -19,6 +19,7 @@ struct ChronoMLCtx {
     gpu_sim::GpuArchTuning arch_tun{};
     std::string backend_name;
     std::string device_name;
+    void* owned_stream = nullptr;
     void* stream = nullptr;
     void* mod = nullptr;
     void* ev_start = nullptr;
@@ -40,6 +41,7 @@ struct ChronoMLCtx {
     void* k_scale_orient = nullptr;
     void* k_hcd128 = nullptr;
     void* k_sparse_delta = nullptr;
+    void* k_linear_scan = nullptr;
 
     ~ChronoMLCtx() {
         pinned.release();
@@ -47,8 +49,8 @@ struct ChronoMLCtx {
         if (gpu) {
             if (ev_start) gpu->event_destroy(ev_start);
             if (ev_end)   gpu->event_destroy(ev_end);
-            if (mod)      gpu->unload_module(mod);
-            if (stream)   gpu->destroy_stream(stream);
+            if (mod)          gpu->unload_module(mod);
+            if (owned_stream) gpu->destroy_stream(owned_stream);
         }
     }
 };
@@ -96,7 +98,8 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
     ctx->arch_tun = gpu_sim::query_arch_tuning(ctx->dev_prof, ctx->gpu->l2_cache_bytes());
     ctx->pinned.attach(ctx->gpu.get());
 
-    if (!ctx->gpu->create_stream(ctx->stream)) return nullptr;
+    if (!ctx->gpu->create_stream(ctx->owned_stream)) return nullptr;
+    ctx->stream = ctx->owned_stream;
     if (!ctx->gpu->load_module(module_path, ctx->mod)) {
         std::fprintf(stderr, "[cml_create] Failed to load GPU module: %s\n", module_path);
         return nullptr;
@@ -118,7 +121,8 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
         ctx->gpu->get_function(ctx->mod, "chrono_ml_unpack_bitplane_bf16_u16", ctx->k_unpack_bf16) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_scale_orient_1pass_f32", ctx->k_scale_orient) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_hcd_block128_f32", ctx->k_hcd128) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_ml_sparse_delta_update_f32", ctx->k_sparse_delta);
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_sparse_delta_update_f32", ctx->k_sparse_delta) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_f32", ctx->k_linear_scan);
     if (!ok) {
         std::fprintf(stderr, "[cml_create] Missing one or more Chrono v4.2 ML kernels in module: %s\n", module_path);
         return nullptr;
@@ -128,6 +132,22 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
 
 HS_EXPORT void cml_destroy(void* handle) {
     delete static_cast<ChronoMLCtx*>(handle);
+}
+
+// Bind an external CUDA/HIP stream (e.g. torch.cuda.current_stream().cuda_stream) so
+// sync=False zero-copy GPU calls execute in-order on the caller's stream without stalls.
+// Passing ext_stream == 0 restores Chrono's owned non-blocking stream.
+HS_EXPORT int cml_set_stream(void* handle, uint64_t ext_stream) {
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx) return -1;
+    ctx->stream = ext_stream ? cml_ptr(ext_stream) : ctx->owned_stream;
+    return 0;
+}
+
+HS_EXPORT uint64_t cml_get_stream(void* handle) {
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->stream) return 0ull;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->stream));
 }
 
 HS_EXPORT int cml_sync(void* handle) {
@@ -431,5 +451,23 @@ HS_EXPORT int cml_hcd_full_pass_f32(
         void* sargs[] = {&H32, &fc, &fi, &fv, &bh, &E, &R, &C, &k_cap, &shared_H};
         if (!ctx->gpu->launch(ctx->k_sparse_delta, R, E, 1u, 256u, 1u, 1u, 0u, ctx->stream, sargs)) return -1;
     }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_linear_scan_f32(
+    void* handle,
+    uint64_t p_a, uint64_t p_b, uint64_t p_out,
+    uint32_t B_batch, uint32_t D, uint32_t T, uint32_t layout, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_linear_scan || B_batch == 0u || D == 0u || T == 0u) return -1;
+    void *a = cml_ptr(p_a), *b = cml_ptr(p_b), *o = cml_ptr(p_out);
+    void* args[] = {&a, &b, &o, &B_batch, &D, &T, &layout};
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    const uint32_t gx = (layout == 0u)
+        ? static_cast<uint32_t>((total_ch + 7ull) / 8ull)
+        : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_linear_scan, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }

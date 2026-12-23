@@ -56,6 +56,7 @@ struct ShimState {
     bool                                        initialized = false;
     int                                         active_device = 0;
     int                                         device_count = 0;
+    int                                         last_rt_error = 0;
     std::string                                 device_name;
     std::string                                 last_error;
 
@@ -398,6 +399,306 @@ CHRONO_SHIM_API int cuStreamSynchronize(void* hStream) {
     return b->sync_stream(hStream) ? kErrSuccess : kErrUnknown;
 }
 
+CHRONO_SHIM_API int cuCtxSynchronize(void) {
+    return cuStreamSynchronize(nullptr);
+}
+
+CHRONO_SHIM_API int cuDeviceTotalMem_v2(size_t* bytes, int dev) {
+    (void)dev;
+    if (!bytes) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    size_t free_b = 0u, total_b = 0u;
+    if (b->get_mem_info(free_b, total_b) && total_b > 0u) {
+        *bytes = total_b;
+        return kErrSuccess;
+    }
+    *bytes = static_cast<size_t>(b->device_profile().total_vram_bytes);
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuDeviceTotalMem(size_t* bytes, int dev) {
+    return cuDeviceTotalMem_v2(bytes, dev);
+}
+
+CHRONO_SHIM_API int cuDeviceGetAttribute(int* pi, int attrib, int dev) {
+    (void)dev;
+    if (!pi) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    const auto p = b->device_profile();
+    switch (attrib) {
+        case 1:  *pi = 1024; break;                        // MAX_THREADS_PER_BLOCK
+        case 8:  *pi = p.shared_mem_per_blk; break;        // MAX_SHARED_MEMORY_PER_BLOCK
+        case 10: *pi = p.wave_size; break;                 // WARP_SIZE
+        case 16: *pi = p.num_multiprocessors; break;       // MULTIPROCESSOR_COUNT
+        case 75: *pi = p.cc_major; break;                  // COMPUTE_CAPABILITY_MAJOR
+        case 76: *pi = p.cc_minor; break;                  // COMPUTE_CAPABILITY_MINOR
+        default: *pi = 0; break;
+    }
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuMemAllocHost_v2(void** pp, size_t bytesize) {
+    if (!pp || bytesize == 0u) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    void* p = nullptr;
+    if (!b->malloc_pinned(p, bytesize)) return kErrOutOfMemory;
+    *pp = p;
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuMemHostAlloc(void** pp, size_t bytesize, unsigned int flags) {
+    (void)flags;
+    return cuMemAllocHost_v2(pp, bytesize);
+}
+
+CHRONO_SHIM_API int cuMemFreeHost(void* p) {
+    if (!p) return kErrSuccess;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    b->free_pinned(p);
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuMemcpyDtoD_v2(uint64_t dstDevice, uint64_t srcDevice, size_t ByteCount) {
+    if (ByteCount == 0u) return kErrSuccess;
+    if (dstDevice == 0ull || srcDevice == 0ull) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return (b->memcpy_d2d_async(
+                reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice)),
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(srcDevice)),
+                ByteCount, nullptr) &&
+            b->sync_stream(nullptr))
+               ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuMemcpyHtoDAsync_v2(uint64_t dstDevice, const void* srcHost, size_t ByteCount, void* hStream) {
+    if (ByteCount == 0u) return kErrSuccess;
+    if (dstDevice == 0ull || !srcHost) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->memcpy_h2d_async(reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice)), srcHost, ByteCount, hStream)
+               ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuMemcpyDtoHAsync_v2(void* dstHost, uint64_t srcDevice, size_t ByteCount, void* hStream) {
+    if (ByteCount == 0u) return kErrSuccess;
+    if (!dstHost || srcDevice == 0ull) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->memcpy_d2h_async(dstHost, reinterpret_cast<const void*>(static_cast<uintptr_t>(srcDevice)), ByteCount, hStream)
+               ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuMemcpyDtoDAsync_v2(uint64_t dstDevice, uint64_t srcDevice, size_t ByteCount, void* hStream) {
+    if (ByteCount == 0u) return kErrSuccess;
+    if (dstDevice == 0ull || srcDevice == 0ull) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->memcpy_d2d_async(
+               reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice)),
+               reinterpret_cast<const void*>(static_cast<uintptr_t>(srcDevice)),
+               ByteCount, hStream)
+               ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuMemsetD8Async(uint64_t dstDevice, unsigned char uc, size_t N, void* hStream) {
+    if (N == 0u) return kErrSuccess;
+    if (dstDevice == 0ull) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->memset_async(reinterpret_cast<void*>(static_cast<uintptr_t>(dstDevice)), static_cast<int>(uc), N, hStream)
+               ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuMemsetD8_v2(uint64_t dstDevice, unsigned char uc, size_t N) {
+    int rc = cuMemsetD8Async(dstDevice, uc, N, nullptr);
+    if (rc != kErrSuccess) return rc;
+    return cuStreamSynchronize(nullptr);
+}
+
+CHRONO_SHIM_API int cuEventCreate(void** phEvent, unsigned int flags) {
+    (void)flags;
+    if (!phEvent) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    void* ev = nullptr;
+    if (!b->event_create(ev)) return kErrUnknown;
+    *phEvent = ev;
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuEventDestroy_v2(void* hEvent) {
+    if (!hEvent) return kErrSuccess;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    b->event_destroy(hEvent);
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuEventRecord(void* hEvent, void* hStream) {
+    if (!hEvent) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->event_record(hEvent, hStream) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuEventSynchronize(void* hEvent) {
+    if (!hEvent) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->event_sync(hEvent) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuEventElapsedTime(float* pMilliseconds, void* hStart, void* hEnd) {
+    if (!pMilliseconds || !hStart || !hEnd) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->event_elapsed_ms(*pMilliseconds, hStart, hEnd) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuStreamBeginCapture_v2(void* hStream, int mode) {
+    (void)mode;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->stream_begin_capture(hStream) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuStreamEndCapture(void* hStream, void** phGraph) {
+    if (!phGraph) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    void* g = nullptr;
+    if (!b->stream_end_capture(hStream, g) || !g) return kErrUnknown;
+    *phGraph = g;
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuGraphInstantiate(void** phGraphExec, void* hGraph, void** phErrorNode, char* logBuffer, size_t bufferSize) {
+    (void)phErrorNode; (void)logBuffer; (void)bufferSize;
+    if (!phGraphExec || !hGraph) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    void* exec = nullptr;
+    if (!b->graph_instantiate(exec, hGraph) || !exec) return kErrUnknown;
+    *phGraphExec = exec;
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuGraphInstantiateWithFlags(void** phGraphExec, void* hGraph, uint64_t flags) {
+    (void)flags;
+    return cuGraphInstantiate(phGraphExec, hGraph, nullptr, nullptr, 0u);
+}
+
+CHRONO_SHIM_API int cuGraphLaunch(void* hGraphExec, void* hStream) {
+    if (!hGraphExec) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->graph_launch(hGraphExec, hStream) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuGraphExecDestroy(void* hGraphExec) {
+    if (!hGraphExec) return kErrSuccess;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    b->graph_exec_destroy(hGraphExec);
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuGraphDestroy(void* hGraph) {
+    if (!hGraph) return kErrSuccess;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    b->graph_destroy(hGraph);
+    return kErrSuccess;
+}
+
+// ============================================================================
+// Standard NVIDIA CUDA Runtime API (`libcudart`) Drop-In Exports
+// ============================================================================
+
+CHRONO_SHIM_API int cudaGetDeviceCount(int* count) { return cuDeviceGetCount(count); }
+CHRONO_SHIM_API int cudaSetDevice(int dev) {
+    if (dev < 0) return kErrInvalidValue;
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.last_rt_error = ensure_backend_locked(st, dev);
+    return st.last_rt_error;
+}
+CHRONO_SHIM_API int cudaGetDevice(int* dev) {
+    if (!dev) return kErrInvalidValue;
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    *dev = st.active_device;
+    return kErrSuccess;
+}
+CHRONO_SHIM_API int cudaDeviceSynchronize(void) { return cuStreamSynchronize(nullptr); }
+CHRONO_SHIM_API int cudaGetLastError(void) {
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    int e = st.last_rt_error;
+    st.last_rt_error = 0;
+    return e;
+}
+CHRONO_SHIM_API int cudaMalloc(void** devPtr, size_t size) {
+    if (!devPtr || size == 0u) return kErrInvalidValue;
+    uint64_t p = 0ull;
+    int rc = cuMemAlloc_v2(&p, size);
+    if (rc == kErrSuccess) *devPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(p));
+    return rc;
+}
+CHRONO_SHIM_API int cudaFree(void* devPtr) {
+    return cuMemFree_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(devPtr)));
+}
+CHRONO_SHIM_API int cudaMallocHost(void** ptr, size_t size) { return cuMemAllocHost_v2(ptr, size); }
+CHRONO_SHIM_API int cudaFreeHost(void* ptr) { return cuMemFreeHost(ptr); }
+CHRONO_SHIM_API int cudaMemcpy(void* dst, const void* src, size_t count, int kind) {
+    if (count == 0u) return kErrSuccess;
+    if (!dst || !src) return kErrInvalidValue;
+    if (kind == 1) return cuMemcpyHtoD_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), src, count);
+    if (kind == 2) return cuMemcpyDtoH_v2(dst, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), count);
+    if (kind == 3) return cuMemcpyDtoD_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
+                                          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), count);
+    std::memcpy(dst, src, count);
+    return kErrSuccess;
+}
+CHRONO_SHIM_API int cudaMemcpyAsync(void* dst, const void* src, size_t count, int kind, void* stream) {
+    if (count == 0u) return kErrSuccess;
+    if (!dst || !src) return kErrInvalidValue;
+    if (kind == 1) return cuMemcpyHtoDAsync_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), src, count, stream);
+    if (kind == 2) return cuMemcpyDtoHAsync_v2(dst, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), count, stream);
+    if (kind == 3) return cuMemcpyDtoDAsync_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
+                                               static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), count, stream);
+    std::memcpy(dst, src, count);
+    return kErrSuccess;
+}
+CHRONO_SHIM_API int cudaMemset(void* devPtr, int value, size_t count) {
+    return cuMemsetD8_v2(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(devPtr)), static_cast<unsigned char>(value), count);
+}
+CHRONO_SHIM_API int cudaMemsetAsync(void* devPtr, int value, size_t count, void* stream) {
+    return cuMemsetD8Async(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(devPtr)), static_cast<unsigned char>(value), count, stream);
+}
+CHRONO_SHIM_API int cudaStreamCreate(void** pStream) { return cuStreamCreate(pStream, 0u); }
+CHRONO_SHIM_API int cudaStreamCreateWithFlags(void** pStream, unsigned int flags) { return cuStreamCreate(pStream, flags); }
+CHRONO_SHIM_API int cudaStreamDestroy(void* stream) { return cuStreamDestroy_v2(stream); }
+CHRONO_SHIM_API int cudaStreamSynchronize(void* stream) { return cuStreamSynchronize(stream); }
+CHRONO_SHIM_API int cudaEventCreate(void** event) { return cuEventCreate(event, 0u); }
+CHRONO_SHIM_API int cudaEventDestroy(void* event) { return cuEventDestroy_v2(event); }
+CHRONO_SHIM_API int cudaEventRecord(void* event, void* stream) { return cuEventRecord(event, stream); }
+CHRONO_SHIM_API int cudaEventSynchronize(void* event) { return cuEventSynchronize(event); }
+CHRONO_SHIM_API int cudaEventElapsedTime(float* ms, void* start, void* end) { return cuEventElapsedTime(ms, start, end); }
+CHRONO_SHIM_API int cudaStreamBeginCapture(void* stream, int mode) { return cuStreamBeginCapture_v2(stream, mode); }
+CHRONO_SHIM_API int cudaStreamEndCapture(void* stream, void** pGraph) { return cuStreamEndCapture(stream, pGraph); }
+CHRONO_SHIM_API int cudaGraphInstantiate(void** pGraphExec, void* graph, void** pErrNode, char* logBuf, size_t bufSz) {
+    return cuGraphInstantiate(pGraphExec, graph, pErrNode, logBuf, bufSz);
+}
+CHRONO_SHIM_API int cudaGraphLaunch(void* graphExec, void* stream) { return cuGraphLaunch(graphExec, stream); }
+CHRONO_SHIM_API int cudaGraphExecDestroy(void* graphExec) { return cuGraphExecDestroy(graphExec); }
+CHRONO_SHIM_API int cudaGraphDestroy(void* graph) { return cuGraphDestroy(graph); }
+
 // ============================================================================
 // Standard AMD HIP C-ABI Exports
 // ============================================================================
@@ -496,6 +797,67 @@ CHRONO_SHIM_API int hipStreamDestroy(void* stream) {
 
 CHRONO_SHIM_API int hipStreamSynchronize(void* stream) {
     return cuStreamSynchronize(stream);
+}
+
+CHRONO_SHIM_API int hipDeviceSynchronize(void) { return cuStreamSynchronize(nullptr); }
+CHRONO_SHIM_API int hipHostMalloc(void** ptr, size_t size, unsigned int flags) { return cuMemHostAlloc(ptr, size, flags); }
+CHRONO_SHIM_API int hipHostFree(void* ptr) { return cuMemFreeHost(ptr); }
+CHRONO_SHIM_API int hipMemcpyAsync(void* dst, const void* src, size_t sizeBytes, int kind, void* stream) {
+    return cudaMemcpyAsync(dst, src, sizeBytes, kind, stream);
+}
+CHRONO_SHIM_API int hipMemset(void* dst, int value, size_t sizeBytes) { return cudaMemset(dst, value, sizeBytes); }
+CHRONO_SHIM_API int hipMemsetAsync(void* dst, int value, size_t sizeBytes, void* stream) {
+    return cudaMemsetAsync(dst, value, sizeBytes, stream);
+}
+CHRONO_SHIM_API int hipEventCreate(void** event) { return cuEventCreate(event, 0u); }
+CHRONO_SHIM_API int hipEventDestroy(void* event) { return cuEventDestroy_v2(event); }
+CHRONO_SHIM_API int hipEventRecord(void* event, void* stream) { return cuEventRecord(event, stream); }
+CHRONO_SHIM_API int hipEventSynchronize(void* event) { return cuEventSynchronize(event); }
+CHRONO_SHIM_API int hipEventElapsedTime(float* ms, void* start, void* stop) { return cuEventElapsedTime(ms, start, stop); }
+CHRONO_SHIM_API int hipStreamBeginCapture(void* stream, int mode) { return cuStreamBeginCapture_v2(stream, mode); }
+CHRONO_SHIM_API int hipStreamEndCapture(void* stream, void** pGraph) { return cuStreamEndCapture(stream, pGraph); }
+CHRONO_SHIM_API int hipGraphInstantiate(void** pGraphExec, void* graph, void** pErrNode, char* logBuf, size_t bufSz) {
+    return cuGraphInstantiate(pGraphExec, graph, pErrNode, logBuf, bufSz);
+}
+CHRONO_SHIM_API int hipGraphLaunch(void* graphExec, void* stream) { return cuGraphLaunch(graphExec, stream); }
+CHRONO_SHIM_API int hipGraphExecDestroy(void* graphExec) { return cuGraphExecDestroy(graphExec); }
+CHRONO_SHIM_API int hipGraphDestroy(void* graph) { return cuGraphDestroy(graph); }
+
+CHRONO_SHIM_API int chrono_shim_flush_stream(void* stream) {
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    return b->flush_stream_nonblocking(stream) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int chrono_shim_parse_hsaco_elf(
+    const void* image,
+    size_t bytes,
+    chrono::baremetal::HsacoElfSummary* out_summary)
+{
+    if (!out_summary) return kErrInvalidValue;
+    std::memset(out_summary, 0, sizeof(*out_summary));
+    chrono::baremetal::HsacoParsedImage parsed;
+    std::string err;
+    if (!chrono::baremetal::parse_hsaco_elf64(image, bytes, parsed, err)) {
+        chrono::baremetal::copy_cstr(out_summary->error, sizeof(out_summary->error), err.c_str());
+        return kErrInvalidImage;
+    }
+    out_summary->ok = 1;
+    out_summary->e_flags = parsed.e_flags;
+    out_summary->num_segments = static_cast<uint32_t>(parsed.load_segments.size());
+    out_summary->num_kernels = static_cast<uint32_t>(parsed.kernels.size());
+    out_summary->image_span_bytes = parsed.image_span_bytes();
+    if (!parsed.kernels.empty()) {
+        const auto& k0 = parsed.kernels[0];
+        out_summary->first_lds_bytes = k0.kd.group_segment_fixed_size;
+        out_summary->first_scratch_bytes = k0.kd.private_segment_fixed_size;
+        out_summary->first_kernarg_size = k0.kd.kernarg_size;
+        out_summary->first_wave32 = ((k0.kd.kernel_code_properties & (1u << 10)) != 0u) ? 1u : 0u;
+        out_summary->first_kd_vaddr = k0.kd_vaddr;
+        out_summary->first_entry_vaddr = k0.entry_vaddr;
+        chrono::baremetal::copy_cstr(out_summary->first_kernel_name, sizeof(out_summary->first_kernel_name), k0.name.c_str());
+    }
+    return kErrSuccess;
 }
 
 // ============================================================================

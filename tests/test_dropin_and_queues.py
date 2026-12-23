@@ -56,6 +56,30 @@ def test_dropin_shim_library_size_and_exports() -> None:
         "cuStreamCreate",
         "cuStreamDestroy_v2",
         "cuStreamSynchronize",
+        "cuCtxSynchronize",
+        "cuDeviceTotalMem_v2",
+        "cuDeviceGetAttribute",
+        "cuMemAllocHost_v2",
+        "cuMemFreeHost",
+        "cuMemcpyDtoD_v2",
+        "cuMemsetD8_v2",
+        "cuEventCreate",
+        "cuEventDestroy_v2",
+        "cuEventRecord",
+        "cuEventSynchronize",
+        "cuEventElapsedTime",
+        "cuStreamBeginCapture_v2",
+        "cuStreamEndCapture",
+        "cuGraphInstantiate",
+        "cuGraphLaunch",
+        "cuGraphExecDestroy",
+        "cuGraphDestroy",
+        "cudaGetDeviceCount",
+        "cudaMalloc",
+        "cudaFree",
+        "cudaMemcpy",
+        "cudaMemset",
+        "cudaDeviceSynchronize",
     ]
     required_hip = [
         "hipInit",
@@ -75,6 +99,8 @@ def test_dropin_shim_library_size_and_exports() -> None:
     ]
     required_chrono = [
         "chrono_shim_backend_info",
+        "chrono_shim_flush_stream",
+        "chrono_shim_parse_hsaco_elf",
         "chrono_shim_vulkan_probe",
         "chrono_shim_vulkan_compute_selftest",
         "chrono_shim_linux_baremetal_probe",
@@ -351,3 +377,125 @@ def test_win_env_tune_strict_readonly_dry_run() -> None:
     assert guard_proc.returncode == 0
     assert "Refusing to apply Windows registry changes" in guard_proc.stderr
     assert json.loads(guard_proc.stdout)["proposal"]["dry_run"] is True
+
+
+def test_dropin_elf_loader_cuda_runtime_graphs_and_ptx_on_amd() -> None:
+    """Verify C++ ELF64 KFD loader, libcudart drop-in, CUDA Graphs, and raw PTX execution on AMD."""
+    from chrono_engine.isa import (
+        emit_ptx_vec_fma_f32,
+        emit_rdna2_ml_suite_hsaco,
+        ref_vec_fma_f32,
+    )
+
+    shim = ChronoDropInShim()
+    cdll = shim.cdll
+
+    # 1. Pure-C++ zero-dependency ELF64 .hsaco KFD loader check (works on ALL OSes / CPU-only CI!)
+    suite_hsaco = emit_rdna2_ml_suite_hsaco("gfx1032")
+    elf_info = shim.parse_hsaco_elf(suite_hsaco)
+    assert elf_info.ok, f"ELF64 parse failed: {elf_info.error}"
+    assert elf_info.num_kernels == 6
+    assert elf_info.num_segments >= 2
+    assert elf_info.image_span_bytes > 0
+    assert elf_info.first_scratch_bytes == 0
+    assert elf_info.first_wave32 == 1
+
+    hsaco_path = NATIVE_DIR / "chrono_engine_all_gfx1032.hsaco"
+    if not hsaco_path.is_file():
+        return
+
+    assert cdll.cuInit(c_uint(0)) == 0
+    info = shim.backend_info()
+    if not info.initialized:
+        return
+
+    # 2. CUDA Runtime API (libcudart drop-in: cudaMalloc / cudaMemset / cudaMemcpy / cudaDeviceSynchronize)
+    cnt = c_int(0)
+    assert cdll.cudaGetDeviceCount(byref(cnt)) == 0 and cnt.value >= 1
+    d_buf = c_void_p(0)
+    assert cdll.cudaMalloc(byref(d_buf), c_size_t(1024)) == 0
+    try:
+        assert cdll.cudaMemset(d_buf, c_int(0), c_size_t(1024)) == 0
+        host_in = np.arange(256, dtype=np.float32)
+        host_out = np.zeros(256, dtype=np.float32)
+        assert cdll.cudaMemcpy(d_buf, c_void_p(host_in.ctypes.data), c_size_t(1024), c_int(1)) == 0
+        assert cdll.cudaMemcpy(c_void_p(host_out.ctypes.data), d_buf, c_size_t(1024), c_int(2)) == 0
+        assert cdll.cudaDeviceSynchronize() == 0
+        assert np.array_equal(host_in, host_out)
+    finally:
+        cdll.cudaFree(d_buf)
+
+    # 3. Raw NVIDIA PTX -> AMD RDNA2 direct loading through CUDA Driver API + CUDA Graph Capture/Replay!
+    n = 1024
+    rng = np.random.default_rng(999)
+    a = np.ascontiguousarray(rng.standard_normal(n).astype(np.float32))
+    b = np.ascontiguousarray(rng.standard_normal(n).astype(np.float32))
+    c = np.ascontiguousarray(rng.standard_normal(n).astype(np.float32))
+    out = np.zeros(n, dtype=np.float32)
+
+    stream = c_void_p(0)
+    ev0, ev1 = c_void_p(0), c_void_p(0)
+    assert cdll.cuStreamCreate(byref(stream), c_uint(0)) == 0
+    assert cdll.cuEventCreate(byref(ev0), c_uint(0)) == 0
+    assert cdll.cuEventCreate(byref(ev1), c_uint(0)) == 0
+
+    da, db, dc, dout = c_uint64(0), c_uint64(0), c_uint64(0), c_uint64(0)
+    assert cdll.cuMemAlloc_v2(byref(da), c_size_t(a.nbytes)) == 0
+    assert cdll.cuMemAlloc_v2(byref(db), c_size_t(b.nbytes)) == 0
+    assert cdll.cuMemAlloc_v2(byref(dc), c_size_t(c.nbytes)) == 0
+    assert cdll.cuMemAlloc_v2(byref(dout), c_size_t(out.nbytes)) == 0
+
+    mod_ptx = 0
+    graph = 0
+    gexec = 0
+    stream_int = int(stream.value or 0)
+    try:
+        assert cdll.cuMemcpyHtoD_v2(da, c_void_p(a.ctypes.data), c_size_t(a.nbytes)) == 0
+        assert cdll.cuMemcpyHtoD_v2(db, c_void_p(b.ctypes.data), c_size_t(b.nbytes)) == 0
+        assert cdll.cuMemcpyHtoD_v2(dc, c_void_p(c.ctypes.data), c_size_t(c.nbytes)) == 0
+
+        mod_ptx = shim.cu_module_load_ptx(emit_ptx_vec_fma_f32("sm_80"))
+        fn = shim.cu_module_get_function(mod_ptx, "chrono_ptx_vec_fma_f32")
+
+        pa, pb, pc, po, pn = c_uint64(da.value), c_uint64(db.value), c_uint64(dc.value), c_uint64(dout.value), c_uint32(n)
+        kparams = [pa, pb, pc, po, pn]
+
+        # Capture a 2-launch CUDA Graph and replay it with event timing + nonblocking flush!
+        shim.cu_stream_begin_capture(stream_int)
+        for _ in range(2):
+            shim.cu_launch_kernel(
+                fn,
+                grid=((n + 255) // 256, 1, 1),
+                block=(256, 1, 1),
+                kernel_params=kparams,
+                stream=stream_int,
+            )
+        graph = shim.cu_stream_end_capture(stream_int)
+        gexec = shim.cu_graph_instantiate(graph)
+
+        assert cdll.cuEventRecord(ev0, stream) == 0
+        shim.cu_graph_launch(gexec, stream_int)
+        assert cdll.cuEventRecord(ev1, stream) == 0
+        shim.flush_stream(stream_int)
+        assert cdll.cuEventSynchronize(ev1) == 0
+
+        ms = c_float(-1.0)
+        assert cdll.cuEventElapsedTime(byref(ms), ev0, ev1) == 0
+        assert ms.value >= 0.0
+
+        assert cdll.cuMemcpyDtoH_v2(c_void_p(out.ctypes.data), dout, c_size_t(out.nbytes)) == 0
+        assert float(np.max(np.abs(out - ref_vec_fma_f32(a, b, c)))) == 0.0
+    finally:
+        if gexec:
+            shim.cu_graph_exec_destroy(gexec)
+        if graph:
+            shim.cu_graph_destroy(graph)
+        if mod_ptx:
+            shim.cu_module_unload(mod_ptx)
+        cdll.cuMemFree_v2(dout)
+        cdll.cuMemFree_v2(dc)
+        cdll.cuMemFree_v2(db)
+        cdll.cuMemFree_v2(da)
+        cdll.cuEventDestroy_v2(ev1)
+        cdll.cuEventDestroy_v2(ev0)
+        cdll.cuStreamDestroy_v2(stream)

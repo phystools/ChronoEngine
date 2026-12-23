@@ -124,6 +124,44 @@ class _LinuxBaremetalProbeResultC(ctypes.Structure):
     ]
 
 
+class _HsacoElfSummaryC(ctypes.Structure):
+    _fields_ = [
+        ("ok", c_int32),
+        ("e_flags", c_uint32),
+        ("num_segments", c_uint32),
+        ("num_kernels", c_uint32),
+        ("image_span_bytes", c_uint64),
+        ("first_lds_bytes", c_uint32),
+        ("first_scratch_bytes", c_uint32),
+        ("first_kernarg_size", c_uint32),
+        ("first_wave32", c_uint32),
+        ("first_kd_vaddr", c_uint64),
+        ("first_entry_vaddr", c_uint64),
+        ("first_kernel_name", c_char * 96),
+        ("error", c_char * 128),
+    ]
+
+
+@dataclass(frozen=True)
+class HsacoElfInfo:
+    ok: bool
+    e_flags: int
+    num_segments: int
+    num_kernels: int
+    image_span_bytes: int
+    first_lds_bytes: int
+    first_scratch_bytes: int
+    first_kernarg_size: int
+    first_wave32: bool
+    first_kd_vaddr: int
+    first_entry_vaddr: int
+    first_kernel_name: str
+    error: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass(frozen=True)
 class ShimBackendInfo:
     initialized: bool
@@ -370,6 +408,55 @@ def _bind_shim_prototypes(lib: ctypes.CDLL) -> None:
     lib.chrono_shim_shutdown.argtypes = []
     lib.chrono_shim_shutdown.restype = c_int
 
+    # Extended CUDA Driver API (Graphs, Events, Async Memcpy, Pinned Host) + CUDA Runtime + ELF64 Parser
+    if hasattr(lib, "cuStreamBeginCapture_v2"):
+        lib.cuStreamBeginCapture_v2.argtypes = [c_void_p, c_int]
+        lib.cuStreamBeginCapture_v2.restype = c_int
+        lib.cuStreamEndCapture.argtypes = [c_void_p, POINTER(c_void_p)]
+        lib.cuStreamEndCapture.restype = c_int
+        lib.cuGraphInstantiate.argtypes = [POINTER(c_void_p), c_void_p, POINTER(c_void_p), c_char_p, c_size_t]
+        lib.cuGraphInstantiate.restype = c_int
+        lib.cuGraphLaunch.argtypes = [c_void_p, c_void_p]
+        lib.cuGraphLaunch.restype = c_int
+        lib.cuGraphExecDestroy.argtypes = [c_void_p]
+        lib.cuGraphExecDestroy.restype = c_int
+        lib.cuGraphDestroy.argtypes = [c_void_p]
+        lib.cuGraphDestroy.restype = c_int
+        lib.cuEventCreate.argtypes = [POINTER(c_void_p), c_uint]
+        lib.cuEventCreate.restype = c_int
+        lib.cuEventDestroy_v2.argtypes = [c_void_p]
+        lib.cuEventDestroy_v2.restype = c_int
+        lib.cuEventRecord.argtypes = [c_void_p, c_void_p]
+        lib.cuEventRecord.restype = c_int
+        lib.cuEventSynchronize.argtypes = [c_void_p]
+        lib.cuEventSynchronize.restype = c_int
+        lib.cuEventElapsedTime.argtypes = [POINTER(c_float), c_void_p, c_void_p]
+        lib.cuEventElapsedTime.restype = c_int
+        lib.cuMemAllocHost_v2.argtypes = [POINTER(c_void_p), c_size_t]
+        lib.cuMemAllocHost_v2.restype = c_int
+        lib.cuMemFreeHost.argtypes = [c_void_p]
+        lib.cuMemFreeHost.restype = c_int
+        lib.cuMemcpyHtoDAsync_v2.argtypes = [c_uint64, c_void_p, c_size_t, c_void_p]
+        lib.cuMemcpyHtoDAsync_v2.restype = c_int
+        lib.cuMemcpyDtoHAsync_v2.argtypes = [c_void_p, c_uint64, c_size_t, c_void_p]
+        lib.cuMemcpyDtoHAsync_v2.restype = c_int
+        lib.cuMemcpyDtoDAsync_v2.argtypes = [c_uint64, c_uint64, c_size_t, c_void_p]
+        lib.cuMemcpyDtoDAsync_v2.restype = c_int
+        lib.cuCtxSynchronize.argtypes = []
+        lib.cuCtxSynchronize.restype = c_int
+        lib.cudaMalloc.argtypes = [POINTER(c_void_p), c_size_t]
+        lib.cudaMalloc.restype = c_int
+        lib.cudaFree.argtypes = [c_void_p]
+        lib.cudaFree.restype = c_int
+        lib.cudaMemcpy.argtypes = [c_void_p, c_void_p, c_size_t, c_int]
+        lib.cudaMemcpy.restype = c_int
+        lib.cudaDeviceSynchronize.argtypes = []
+        lib.cudaDeviceSynchronize.restype = c_int
+        lib.chrono_shim_flush_stream.argtypes = [c_void_p]
+        lib.chrono_shim_flush_stream.restype = c_int
+        lib.chrono_shim_parse_hsaco_elf.argtypes = [c_void_p, c_size_t, POINTER(_HsacoElfSummaryC)]
+        lib.chrono_shim_parse_hsaco_elf.restype = c_int
+
 
 class ChronoDropInShim:
     """High-level Python interface to `chrono_dropin_shim` CUDA/HIP C-ABI replacement."""
@@ -495,6 +582,66 @@ class ChronoDropInShim:
 
     def cu_stream_synchronize(self, stream: int = 0) -> None:
         self._check(int(self.cdll.cuStreamSynchronize(c_void_p(stream))), "cuStreamSynchronize")
+
+    def flush_stream(self, stream: int = 0) -> None:
+        self._check(int(self.cdll.chrono_shim_flush_stream(c_void_p(stream))), "chrono_shim_flush_stream")
+
+    def cu_module_load_ptx(self, ptx_source: str, block_size: int = 256) -> int:
+        """Load raw NVIDIA PTX source on EITHER NVIDIA CUDA or AMD RDNA2 (via zero-compiler PTX->RDNA2)!"""
+        info = self.backend_info()
+        if not info.initialized:
+            self.cu_init(0)
+            info = self.backend_info()
+        if info.backend == "rocm":
+            from .isa.ptx_to_rdna2 import translate_ptx_to_rdna2_hsaco
+            arch = info.arch_name.split(":")[0] if info.arch_name else "gfx1032"
+            hsaco = translate_ptx_to_rdna2_hsaco(ptx_source, arch=arch, block_size=block_size)
+            return self.cu_module_load_data(hsaco)
+        ptx_bytes = ptx_source.encode("utf-8") + b"\x00"
+        return self.cu_module_load_data(ptx_bytes)
+
+    def cu_stream_begin_capture(self, stream: int = 0, mode: int = 0) -> None:
+        self._check(int(self.cdll.cuStreamBeginCapture_v2(c_void_p(stream), c_int(mode))), "cuStreamBeginCapture_v2")
+
+    def cu_stream_end_capture(self, stream: int = 0) -> int:
+        g = c_void_p(0)
+        self._check(int(self.cdll.cuStreamEndCapture(c_void_p(stream), byref(g))), "cuStreamEndCapture")
+        return int(g.value or 0)
+
+    def cu_graph_instantiate(self, graph: int) -> int:
+        ex = c_void_p(0)
+        self._check(int(self.cdll.cuGraphInstantiate(byref(ex), c_void_p(graph), None, None, c_size_t(0))), "cuGraphInstantiate")
+        return int(ex.value or 0)
+
+    def cu_graph_launch(self, graph_exec: int, stream: int = 0) -> None:
+        self._check(int(self.cdll.cuGraphLaunch(c_void_p(graph_exec), c_void_p(stream))), "cuGraphLaunch")
+
+    def cu_graph_exec_destroy(self, graph_exec: int) -> None:
+        self._check(int(self.cdll.cuGraphExecDestroy(c_void_p(graph_exec))), "cuGraphExecDestroy")
+
+    def cu_graph_destroy(self, graph: int) -> None:
+        self._check(int(self.cdll.cuGraphDestroy(c_void_p(graph))), "cuGraphDestroy")
+
+    def parse_hsaco_elf(self, hsaco_bytes: bytes) -> HsacoElfInfo:
+        """Inspect a raw ELF64 `.hsaco` image via Chrono's zero-dependency C++ KFD ELF loader."""
+        buf = ctypes.create_string_buffer(hsaco_bytes, len(hsaco_bytes))
+        raw = _HsacoElfSummaryC()
+        self.cdll.chrono_shim_parse_hsaco_elf(ctypes.cast(buf, c_void_p), c_size_t(len(hsaco_bytes)), byref(raw))
+        return HsacoElfInfo(
+            ok=bool(raw.ok),
+            e_flags=int(raw.e_flags),
+            num_segments=int(raw.num_segments),
+            num_kernels=int(raw.num_kernels),
+            image_span_bytes=int(raw.image_span_bytes),
+            first_lds_bytes=int(raw.first_lds_bytes),
+            first_scratch_bytes=int(raw.first_scratch_bytes),
+            first_kernarg_size=int(raw.first_kernarg_size),
+            first_wave32=bool(raw.first_wave32),
+            first_kd_vaddr=int(raw.first_kd_vaddr),
+            first_entry_vaddr=int(raw.first_entry_vaddr),
+            first_kernel_name=_decode_cstr(raw.first_kernel_name),
+            error=_decode_cstr(raw.error),
+        )
 
     # --- Diagnostics ---
 

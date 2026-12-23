@@ -748,3 +748,55 @@ kernel void chrono_ml_sparse_delta_update_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// 13. Exact O(B*D*T) Linear-Time Parallel Associative Scan (Zero LDS, Zero Double)
+kernel void chrono_ml_linear_scan_f32(
+    const device float* a_in    [[buffer(0)]],
+    const device float* b_in    [[buffer(1)]],
+    device float*       out_h   [[buffer(2)]],
+    constant uint&      B_batch [[buffer(3)]],
+    constant uint&      D       [[buffer(4)]],
+    constant uint&      T       [[buffer(5)]],
+    constant uint&      layout  [[buffer(6)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    const ulong total_ch = static_cast<ulong>(B_batch) * static_cast<ulong>(D);
+    if (layout == 0u) {
+        const uint lane32 = tid & 31u;
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 8ul + static_cast<ulong>(tid >> 5);
+        if (ch >= total_ch) return;
+        const ulong base = ch * static_cast<ulong>(T);
+        float h_carry = 0.0f;
+        for (uint t0 = 0u; t0 < T; t0 += 32u) {
+            const uint t = t0 + lane32;
+            const bool valid = (t < T);
+            float av = valid ? a_in[base + t] : 1.0f;
+            float bv = valid ? b_in[base + t] : 0.0f;
+            for (uint off = 1u; off < 32u; off <<= 1u) {
+                const float ap = simd_shuffle_up(av, off);
+                const float bp = simd_shuffle_up(bv, off);
+                if (lane32 >= off) {
+                    bv = fma(av, bp, bv);
+                    av = av * ap;
+                }
+            }
+            const float ht = fma(av, h_carry, bv);
+            if (valid) out_h[base + t] = ht;
+            h_carry = simd_broadcast(ht, 31);
+        }
+    } else {
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+        if (ch >= total_ch) return;
+        const ulong b_idx = ch / static_cast<ulong>(D);
+        const ulong d_idx = ch - b_idx * static_cast<ulong>(D);
+        const ulong stride = static_cast<ulong>(D);
+        ulong off = b_idx * static_cast<ulong>(T) * stride + d_idx;
+        float h = 0.0f;
+        for (uint t = 0u; t < T; ++t) {
+            h = fma(a_in[off], h, b_in[off]);
+            out_h[off] = h;
+            off += stride;
+        }
+    }
+}

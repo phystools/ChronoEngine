@@ -150,6 +150,7 @@ def run_ml_selftest(
         ref_dwconv1d_ln,
         ref_hcd_full_pass,
         ref_kron_fwht64,
+        ref_linear_scan,
         ref_residual_layernorm,
         ref_residual_rmsnorm,
         ref_scale_orient_1pass,
@@ -288,6 +289,24 @@ def run_ml_selftest(
             "total_flips": int(np.sum(gpu_out["flip_cnt"])),
             "kernel_ms": gpu_out["kernel_ms"],
             "pass": b_diff == 0 and fc_diff == 0 and g_err < 1e-4 and bh_err < 1e-4,
+        }
+
+        # 13. Exact O(B*D*T) Wave32 Parallel Associative Linear Scan (both [B,D,T] & [B,T,D])
+        a_cf = rng.uniform(0.5, 0.99, size=(4, 32, 128)).astype(np.float32)
+        b_cf = rng.standard_normal((4, 32, 128)).astype(np.float32) * 0.25
+        hg_cf = ops.linear_scan(a_cf, b_cf, channel_first=True)
+        hr_cf = ref_linear_scan(a_cf, b_cf, channel_first=True)
+        err_cf = float(np.max(np.abs(hg_cf - hr_cf)))
+        a_cl = np.ascontiguousarray(np.transpose(a_cf, (0, 2, 1)))
+        b_cl = np.ascontiguousarray(np.transpose(b_cf, (0, 2, 1)))
+        hg_cl = ops.linear_scan(a_cl, b_cl, channel_first=False)
+        hr_cl = ref_linear_scan(a_cl, b_cl, channel_first=False)
+        err_cl = float(np.max(np.abs(hg_cl - hr_cl)))
+        results["linear_scan"] = {
+            "max_abs_diff_cf": err_cf,
+            "max_abs_diff_cl": err_cl,
+            "kernel_ms": ops.last_kernel_ms,
+            "pass": err_cf < 1e-4 and err_cl < 1e-4,
         }
     finally:
         if owned:

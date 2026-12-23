@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+    #include <immintrin.h>
+#endif
 
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
@@ -342,6 +347,7 @@ public:
     virtual bool create_stream(void*& out_stream) = 0;
     virtual void destroy_stream(void* stream) = 0;
     virtual bool sync_stream(void* stream) = 0;
+    virtual bool flush_stream_nonblocking(void* /*stream*/) { return true; }
     virtual bool load_module(const char* path, void*& out_mod) = 0;
     virtual bool load_module_data(const void* /*image*/, size_t /*bytes*/, void*& /*out_mod*/) { return false; }
     virtual void unload_module(void* mod) = 0;
@@ -871,30 +877,55 @@ public:
                     ~TempEvGuard() { if (active && destroy_fn && handle) destroy_fn(handle); }
                 } guard{p_event_destroy, ev, owns_temp_ev};
                 if (p_event_record(ev, s) == 0) {
-                    const ULONGLONG t0 = GetTickCount64();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const int64_t watchdog_us = static_cast<int64_t>(wddm_watchdog_ms_) * 1000LL;
+                    const bool is_dgpu = (prof_.unified_memory == 0);
                     for (;;) {
                         const err_t q = p_event_query(ev);
                         if (q == 0) return true; // hipSuccess
                         if (q != 600 /*hipErrorNotReady*/) {
                             return p_stream_sync(s) == 0;
                         }
-                        const ULONGLONG elapsed = GetTickCount64() - t0;
-                        if (elapsed > static_cast<ULONGLONG>(wddm_watchdog_ms_)) {
+                        const int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        if (elapsed_us > watchdog_us) {
                             std::fprintf(stderr,
                                 "[Chrono WDDM Guard] sync_stream watchdog exceeded %u ms; aborting wait to avoid TDR hang.\n",
                                 wddm_watchdog_ms_);
                             return false;
                         }
-                        // Avoid Windows 15.625 ms (64 Hz) Sleep() timer-quantum trap: spin-yield via SwitchToThread()
-                        // for up to 250 ms before falling back to Sleep(1) (+10% to +54% measured gain!).
-                        if (elapsed < 250ull) SwitchToThread();
-                        else                  Sleep(1);
+                        // Two-stage WDDM low-jitter poll:
+                        //  - dGPU < 6 ms: tight _mm_pause() spin avoids 0.3-0.7 ms Windows SwitchToThread() oversleep
+                        //  - iGPU (0 ms) or dGPU 6..250 ms: SwitchToThread() avoids 15.625 ms Sleep() timer quantum
+                        //  - > 250 ms: Sleep(1) keeps CPU cool during long kernels
+                        if (is_dgpu && elapsed_us < 6000LL) {
+#if defined(__x86_64__) || defined(_M_X64)
+                            _mm_pause();
+#endif
+                        } else if (elapsed_us < 250000LL) {
+                            SwitchToThread();
+                        } else {
+                            Sleep(1);
+                        }
                     }
                 }
             }
         }
 #endif
         return p_stream_sync(s) == 0;
+    }
+    bool flush_stream_nonblocking(void* s) override {
+#ifdef _WIN32
+        if (wddm_sync_ev_ && p_event_record && p_event_query) {
+            std::unique_lock<std::mutex> lk(wddm_sync_mu_, std::try_to_lock);
+            if (lk.owns_lock() && p_event_record(wddm_sync_ev_, s) == 0) {
+                (void)p_event_query(wddm_sync_ev_);
+                return true;
+            }
+        }
+#endif
+        (void)s;
+        return true;
     }
     bool load_module(const char* path, void*& m) override { return p_mod_load(&m, path) == 0; }
     bool load_module_data(const void* img, size_t /*bytes*/, void*& m) override {

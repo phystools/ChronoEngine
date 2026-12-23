@@ -47,6 +47,7 @@ from chrono_engine.isa import (  # noqa: E402
     emit_ptx_unperm_bitpack_u32,
     emit_ptx_vec_fma_f32,
     emit_rdna2_axpby_relu_hsaco,
+    emit_rdna2_ml_suite_hsaco,
     emit_rdna2_suite_hsaco,
     emit_rdna2_vec_fma_hsaco,
     find_rocm_llvm_tools,
@@ -55,6 +56,7 @@ from chrono_engine.isa import (  # noqa: E402
     ref_dot2_gemv_f16,
     ref_fwht64_f32,
     ref_vec_fma_f32,
+    translate_ptx_to_rdna2_hsaco,
     validate_ptx_syntax,
 )
 from chrono_engine.isa.rdna2_encoder import (  # noqa: E402
@@ -419,3 +421,178 @@ def test_ptx_validator_catches_errors() -> None:
     bad_lbl = good.replace("bra L_FMA_DONE;", "bra L_MISSING;", 1)
     r_lbl = validate_ptx_syntax(bad_lbl)
     assert not r_lbl.ok and any("L_MISSING" in e for e in r_lbl.errors)
+
+
+# ---------------------------------------------------------------------------
+# 4. Pure-Python RDNA2 6-Kernel ML Suite & Clean-Room PTX -> RDNA2 Compiler
+# ---------------------------------------------------------------------------
+
+def test_rdna2_ml_suite_6_kernels_zero_spill_and_live_rx6800s(tmp_path: Path) -> None:
+    """Pure-Python 6-kernel RDNA2 ML suite has 0 B spills/LDS and exact parity on RX 6800S."""
+    blob = emit_rdna2_ml_suite_hsaco("gfx1032")
+    assert blob[:4] == b"\x7fELF"
+    meta = _extract_amdgpu_metadata(blob)
+    expected = {
+        "chrono_isa_vec_fma_f32",
+        "chrono_isa_axpby_relu_f32",
+        "chrono_isa_silu_f32",
+        "chrono_isa_fwht64_f32",
+        "chrono_isa_unperm_bitpack_u32",
+        "chrono_isa_rmsnorm32_f32",
+    }
+    assert {k[".name"] for k in meta["amdhsa.kernels"]} == expected
+    for k in meta["amdhsa.kernels"]:
+        assert k[".private_segment_fixed_size"] == 0
+        assert k[".group_segment_fixed_size"] == 0
+        assert k[".wavefront_size"] == 32
+
+    p = tmp_path / "rdna2_ml_suite.hsaco"
+    p.write_bytes(blob)
+    assert audit_hsaco(p, fail_on_spill=True, show_all=True) == 0
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    rng = np.random.default_rng(314)
+    with runner:
+        mod = runner.load_hsaco_bytes(blob)
+
+        # 1. SiLU
+        n = 1024
+        x = rng.uniform(-6.0, 6.0, size=(n,)).astype(np.float32)
+        dx = runner.upload(x)
+        dy = runner.alloc_bytes(x.nbytes)
+        runner.launch(
+            runner.get_function(mod, "chrono_isa_silu_f32"),
+            grid=((n + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[dx, dy, ctypes.c_uint32(n)],
+        )
+        got_silu = runner.download(dy, (n,), np.float32)
+        ref_silu = (x / (1.0 + np.exp(-x))).astype(np.float32)
+        assert float(np.max(np.abs(got_silu - ref_silu))) < 5e-6
+
+        # 2. Register-resident Wave32 ds_swizzle FWHT-64 (0 B LDS!, block=(32,1,1), grid=(rows,1,1))
+        rows = 16
+        xf = rng.standard_normal((rows, 64)).astype(np.float32)
+        dxf = runner.upload(xf)
+        dyf = runner.alloc_bytes(xf.nbytes)
+        runner.launch(
+            runner.get_function(mod, "chrono_isa_fwht64_f32"),
+            grid=(rows, 1, 1),
+            block=(32, 1, 1),
+            args=[dxf, dyf, ctypes.c_uint32(rows), ctypes.c_float(0.125)],
+        )
+        got_fwht = runner.download(dyf, (rows, 64), np.float32)
+        ref_fwht = ref_fwht64_f32(xf, normalize=True)
+        assert float(np.max(np.abs(got_fwht - ref_fwht))) < 1e-6
+
+        # 3. Zero-atomic Wave32 ballot 1-bit sign packer (0 bit diffs!, block=(32,1,1), grid=(n_words,1,1))
+        n_words = 64
+        xp = rng.standard_normal((n_words, 32)).astype(np.float32)
+        dxp = runner.upload(xp)
+        dpk = runner.alloc_bytes(n_words * 4)
+        runner.launch(
+            runner.get_function(mod, "chrono_isa_unperm_bitpack_u32"),
+            grid=(n_words, 1, 1),
+            block=(32, 1, 1),
+            args=[dxp, dpk, ctypes.c_uint32(n_words)],
+        )
+        got_pk = runner.download(dpk, (n_words,), np.uint32)
+        bits = (xp >= 0.0).astype(np.uint32)
+        ref_pk = np.sum(bits << np.arange(32, dtype=np.uint32)[None, :], axis=1, dtype=np.uint32)
+        assert int(np.count_nonzero(got_pk != ref_pk)) == 0
+
+        # 4. Zero-LDS Wave32 ds_swizzle RMSNorm-32 (block=(32,1,1), grid=(n_rows,1,1))
+        xr = rng.standard_normal((32, 32)).astype(np.float32)
+        wr = rng.uniform(0.5, 1.5, size=(32,)).astype(np.float32)
+        dxr, dwr = runner.upload(xr), runner.upload(wr)
+        dyr = runner.alloc_bytes(xr.nbytes)
+        eps = 1e-5
+        runner.launch(
+            runner.get_function(mod, "chrono_isa_rmsnorm32_f32"),
+            grid=(32, 1, 1),
+            block=(32, 1, 1),
+            args=[dxr, dwr, dyr, ctypes.c_uint32(32), ctypes.c_float(eps)],
+        )
+        got_rms = runner.download(dyr, (32, 32), np.float32)
+        ref_rms = (xr / np.sqrt(np.mean(xr * xr, axis=-1, keepdims=True) + eps) * wr).astype(np.float32)
+        assert float(np.max(np.abs(got_rms - ref_rms))) < 2e-6
+
+
+def test_ptx_to_rdna2_clean_room_compiler_zero_spill_and_live_rx6800s(tmp_path: Path) -> None:
+    """Compile raw NVIDIA PTX -> AMD RDNA2 .hsaco with ZERO compilers/graphics APIs and verify LIVE."""
+    ptx_fma = emit_ptx_vec_fma_f32("sm_80")
+    ptx_fwht = emit_ptx_fwht64_f32("sm_80")
+    ptx_bp = emit_ptx_unperm_bitpack_u32("sm_80")
+
+    blobs = {
+        "fma": translate_ptx_to_rdna2_hsaco(ptx_fma, arch="gfx1032"),
+        "fwht": translate_ptx_to_rdna2_hsaco(ptx_fwht, arch="gfx1032"),
+        "bp": translate_ptx_to_rdna2_hsaco(ptx_bp, arch="gfx1032"),
+    }
+    for tag, blob in blobs.items():
+        p = tmp_path / f"ptx_{tag}.hsaco"
+        p.write_bytes(blob)
+        assert audit_hsaco(p, fail_on_spill=True, show_all=True) == 0
+        meta = _extract_amdgpu_metadata(blob)
+        for k in meta["amdhsa.kernels"]:
+            assert k[".private_segment_fixed_size"] == 0
+            assert k[".group_segment_fixed_size"] == 0
+            assert k[".wavefront_size"] == 32
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    rng = np.random.default_rng(4242)
+    with runner:
+        # 1. PTX vec_fma -> bit-exact on RX 6800S!
+        n = 1024
+        a = rng.standard_normal(n).astype(np.float32)
+        b = rng.standard_normal(n).astype(np.float32)
+        c = rng.standard_normal(n).astype(np.float32)
+        mod_fma = runner.load_hsaco_bytes(blobs["fma"])
+        da, db, dc = runner.upload(a), runner.upload(b), runner.upload(c)
+        dout = runner.alloc_bytes(n * 4)
+        runner.launch(
+            runner.get_function(mod_fma, "chrono_ptx_vec_fma_f32"),
+            grid=((n + 255) // 256, 1, 1),
+            block=(256, 1, 1),
+            args=[da, db, dc, dout, ctypes.c_uint32(n)],
+        )
+        got_fma = runner.download(dout, (n,), np.float32)
+        assert float(np.max(np.abs(got_fma - ref_vec_fma_f32(a, b, c)))) == 0.0
+
+        # 2. PTX fwht64 (shfl.sync.bfly.b32 -> ds_swizzle_xor) -> exact on RX 6800S!
+        rows = 16
+        xf = rng.standard_normal((rows, 64)).astype(np.float32)
+        mod_fwht = runner.load_hsaco_bytes(blobs["fwht"])
+        dxf = runner.upload(xf)
+        dyf = runner.alloc_bytes(xf.nbytes)
+        runner.launch(
+            runner.get_function(mod_fwht, "chrono_ptx_fwht64_f32"),
+            grid=((rows + 7) // 8, 1, 1),
+            block=(256, 1, 1),
+            args=[dxf, dyf, ctypes.c_uint32(rows), ctypes.c_uint32(1)],
+        )
+        got_fwht = runner.download(dyf, (rows, 64), np.float32)
+        assert float(np.max(np.abs(got_fwht - ref_fwht64_f32(xf, normalize=True)))) < 1e-6
+
+        # 3. PTX unperm_bitpack (vote.sync.ballot.b32 -> Wave32 SGPR) -> 0 bit diffs!
+        R, C = 16, 128
+        xp = rng.standard_normal((R, C)).astype(np.float32)
+        inv_perm = rng.permutation(C).astype(np.int32)
+        mod_bp = runner.load_hsaco_bytes(blobs["bp"])
+        dxp, dip = runner.upload(xp), runner.upload(inv_perm)
+        dpk = runner.alloc_bytes(R * (C // 32) * 4)
+        runner.launch(
+            runner.get_function(mod_bp, "chrono_ptx_unperm_bitpack_u32"),
+            grid=(R, (C // 32 + 7) // 8, 1),
+            block=(256, 1, 1),
+            args=[dxp, dip, dpk, ctypes.c_uint32(R), ctypes.c_uint32(C)],
+        )
+        got_pk = runner.download(dpk, (R, C // 32), np.uint32)
+        from chrono_engine.ml_ops import ref_unperm_bitpack
+        assert int(np.count_nonzero(got_pk != ref_unperm_bitpack(xp, inv_perm))) == 0

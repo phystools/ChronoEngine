@@ -6,6 +6,8 @@ $roots = @($env:CHRONO_ROCM_CORE, $env:ROCM_PATH, $env:HIP_PATH, "C:\Program Fil
 try {
     $pySdk = python -c "import _rocm_sdk_core, pathlib; print(pathlib.Path(_rocm_sdk_core.__file__).parent)" 2>$null
     if ($pySdk) { $roots += $pySdk.Trim() }
+    $baseSdk = python -c "import sys, pathlib; p = pathlib.Path(sys.base_prefix)/'Lib'/'site-packages'/'_rocm_sdk_core'; print(p if p.exists() else '')" 2>$null
+    if ($baseSdk) { $roots += $baseSdk.Trim() }
 } catch {}
 
 foreach ($r in $roots) {

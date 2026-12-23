@@ -74,14 +74,14 @@ struct MetalModule {
     std::vector<MetalFunc*> funcs;
 };
 
-// Exact C-ABI argument spec for all 55 HyperSim kernels:
+// Exact C-ABI argument spec for all 14 ChronoEngine kernels:
 //   'P' = 8-byte device pointer (64-bit gpuAddress or 0ULL)
 //   'Q' = 8-byte uint64 scalar
 //   'U' = 4-byte uint32/int32/float scalar
 //   'B' = HsParamBatch (336 bytes, 8-byte aligned)
 const char* lookup_kernel_arg_spec(const std::string& name) {
     static const std::unordered_map<std::string, const char*> kSpecs = {
-        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (12)
+        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (13)
         {"chrono_ml_residual_rmsnorm_f32",     "PPPPPUUU"},
         {"chrono_ml_residual_layernorm_f32",   "PPPPPPUUU"},
         {"chrono_ml_bias_act_f32",             "PPPUUU"},
@@ -94,6 +94,7 @@ const char* lookup_kernel_arg_spec(const std::string& name) {
         {"chrono_ml_scale_orient_1pass_f32",   "PPPUUU"},
         {"chrono_ml_hcd_block128_f32",         "PPPPPPPPPUUUUUU"},
         {"chrono_ml_sparse_delta_update_f32",  "PPPPPUUUUU"},
+        {"chrono_ml_linear_scan_f32",          "PPPUUUU"},
         // ChronoEngine Single-Launch Persistent Bytecode Mega-Kernel VM (1)
         {"chrono_vm_execute_f32",              "PPUP"},
     };

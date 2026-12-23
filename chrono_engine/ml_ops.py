@@ -380,6 +380,10 @@ class ChronoMLOps:
         L.cml_destroy.restype = None
         L.cml_sync.argtypes = [c_void_p]
         L.cml_sync.restype = c_int
+        L.cml_set_stream.argtypes = [c_void_p, c_uint64]
+        L.cml_set_stream.restype = c_int
+        L.cml_get_stream.argtypes = [c_void_p]
+        L.cml_get_stream.restype = c_uint64
         L.cml_last_kernel_ms.argtypes = [c_void_p]
         L.cml_last_kernel_ms.restype = c_float
         L.cml_get_backend_info.argtypes = [c_void_p, c_char_p, c_int]
@@ -454,6 +458,11 @@ class ChronoMLOps:
             c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_int,
         ]
         L.cml_hcd_full_pass_f32.restype = c_int
+        L.cml_linear_scan_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_linear_scan_f32.restype = c_int
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -468,6 +477,15 @@ class ChronoMLOps:
 
     def __exit__(self, *_: Any) -> None:
         self.close()
+
+    def set_stream(self, ext_stream: int = 0) -> None:
+        """Bind an external CUDA/HIP stream (e.g. `torch.cuda.current_stream().cuda_stream`), or `0` to restore."""
+        if self.lib.cml_set_stream(self.handle, int(ext_stream)) != 0:
+            raise RuntimeError("cml_set_stream failed")
+
+    def get_stream(self) -> int:
+        """Return the currently bound raw CUDA/HIP stream pointer."""
+        return int(self.lib.cml_get_stream(self.handle))
 
     @property
     def last_kernel_ms(self) -> float:
@@ -924,18 +942,63 @@ class ChronoMLOps:
 
     def hcd_full_pass(
         self,
-        H_f16: np.ndarray,
-        alpha: np.ndarray,
-        B_in: np.ndarray,
-        G_row: np.ndarray,
+        H_f16: Any,
+        alpha: Any,
+        B_in: Any,
+        G_row: Any,
         *,
-        h_scale: np.ndarray | None = None,
-        H_f32: np.ndarray | None = None,
-        BH_out: np.ndarray | None = None,
+        h_scale: Any = None,
+        H_f32: Any = None,
+        BH_out: Any = None,
         k_cap: int = 256,
         shared_H: bool = True,
+        sync: bool = True,
     ) -> dict[str, Any]:
-        """Run a full 128-col-tiled HCD pass in C++ (+ optional exact sparse-delta `BH_out` update)."""
+        """Run a full 128-col-tiled HCD pass in C++ (+ optional exact sparse-delta `BH_out` update).
+
+        Accepts either zero-copy PyTorch CUDA/ROCm GPU tensors (zero H2D/D2H bounce!) or NumPy arrays.
+        """
+        if _is_torch_gpu_tensor(G_row):
+            import torch
+
+            H16c = H_f16.contiguous()
+            alc = alpha.contiguous()
+            Bic = B_in.contiguous()
+            Grc = G_row.contiguous()
+            E, R, C = int(Grc.shape[0]), int(Grc.shape[1]), int(Grc.shape[2])
+            H32c = H_f32.contiguous() if H_f32 is not None else None
+            hsc = h_scale.contiguous() if h_scale is not None else None
+            BHc = BH_out.contiguous() if BH_out is not None else None
+            dev = Grc.device
+            fc = torch.empty((E, R), device=dev, dtype=torch.int32)
+            fi = torch.empty((E, R, int(k_cap)), device=dev, dtype=torch.int16)
+            fv = torch.empty((E, R, int(k_cap)), device=dev, dtype=torch.float32)
+            rc = self.lib.cml_hcd_full_pass_f32(
+                self.handle,
+                int(H16c.data_ptr()),
+                int(H32c.data_ptr()) if H32c is not None else 0,
+                int(hsc.data_ptr()) if hsc is not None else 0,
+                int(alc.data_ptr()),
+                int(Bic.data_ptr()),
+                int(Grc.data_ptr()),
+                int(BHc.data_ptr()) if BHc is not None else 0,
+                int(fc.data_ptr()),
+                int(fi.data_ptr()),
+                int(fv.data_ptr()),
+                E, R, C, int(k_cap), int(bool(shared_H)), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_hcd_full_pass_f32 failed")
+            return {
+                "G_row": Grc,
+                "B_out": Bic,
+                "flip_cnt": fc,
+                "flip_idx": fi,
+                "flip_val": fv,
+                "BH_out": BHc,
+                "kernel_ms": self.last_kernel_ms,
+            }
+
         H16 = _as_contig_np(H_f16, np.float16).view(np.uint16)
         al = _as_contig_np(alpha, np.float32)
         Bi = _as_contig_np(B_in, np.uint32)
@@ -986,3 +1049,72 @@ class ChronoMLOps:
             "BH_out": self.download_pinned(sBH, slot=1) if sBH is not None else None,
             "kernel_ms": self.last_kernel_ms,
         }
+
+    # --- 13. Exact O(B*D*T) Linear-Time Parallel Associative Scan (Replaces O(T^2) Causal Attention!) ---
+
+    def linear_scan(
+        self,
+        a: Any,
+        b: Any,
+        *,
+        channel_first: bool = True,
+        sync: bool = True,
+    ) -> Any:
+        """Exact O(B*D*T) parallel associative scan: `h[t] = a[t] * h[t-1] + b[t]`.
+
+        Args:
+            a, b: shape `(B, D, T)` if `channel_first=True` (`layout=0`, Wave32 `GPU_SHFL_UP32`
+                  prefix scan), or `(B, T, D)` if `channel_first=False` (`layout=1`, coalesced D).
+        """
+        layout = 0 if channel_first else 1
+        if _is_torch_gpu_tensor(a) and _is_torch_gpu_tensor(b):
+            import torch
+            ac = a.contiguous()
+            bc = b.contiguous()
+            if channel_first:
+                B_b, D_b, T_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            else:
+                B_b, T_b, D_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            out = torch.empty_like(ac)
+            rc = self.lib.cml_linear_scan_f32(
+                self.handle, int(ac.data_ptr()), int(bc.data_ptr()), int(out.data_ptr()),
+                B_b, D_b, T_b, layout, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_linear_scan_f32 failed")
+            return out
+
+        aa = _as_contig_np(a, np.float32)
+        bb = _as_contig_np(b, np.float32)
+        if aa.ndim != 3 or bb.shape != aa.shape:
+            raise ValueError(f"Expected matching 3D arrays for linear_scan, got {aa.shape} and {bb.shape}")
+        if channel_first:
+            B_b, D_b, T_b = aa.shape
+        else:
+            B_b, T_b, D_b = aa.shape
+        self._ensure_arena(aa.nbytes * 3 + 4096)
+        self.reset_arena()
+        pa, _ = self._stage_np(aa, np.float32, slot=0)
+        pb, _ = self._stage_np(bb, np.float32, slot=1)
+        so = self.alloc_slice(aa.shape, np.float32)
+        if self.lib.cml_linear_scan_f32(self.handle, pa, pb, so.ptr, B_b, D_b, T_b, layout, 1) != 0:
+            raise RuntimeError("cml_linear_scan_f32 failed")
+        return self.download_pinned(so, slot=0)
+
+
+def ref_linear_scan(a: np.ndarray, b: np.ndarray, *, channel_first: bool = True) -> np.ndarray:
+    """Exact sequential reference for `h[t] = a[t] * h[t-1] + b[t]` (`O(B*D*T)`)."""
+    aa = np.asarray(a, dtype=np.float32)
+    bb = np.asarray(b, dtype=np.float32)
+    out = np.empty_like(aa, dtype=np.float32)
+    if channel_first:
+        h = np.zeros(aa.shape[:2], dtype=np.float32)
+        for t in range(aa.shape[2]):
+            h = aa[:, :, t] * h + bb[:, :, t]
+            out[:, :, t] = h
+    else:
+        h = np.zeros((aa.shape[0], aa.shape[2]), dtype=np.float32)
+        for t in range(aa.shape[1]):
+            h = aa[:, t, :] * h + bb[:, t, :]
+            out[:, t, :] = h
+    return out

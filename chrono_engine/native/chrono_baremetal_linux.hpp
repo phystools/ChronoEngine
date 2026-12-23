@@ -24,6 +24,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #ifdef __linux__
     #include <dirent.h>
@@ -694,6 +697,298 @@ inline LinuxBaremetalProbeResult probe_linux_baremetal() {
     r.kfd = KfdAqlQueue::probe();
     r.nv  = NvQmdQueue::probe();
     return r;
+}
+
+// ============================================================================
+// Part 3: Clean-Room Zero-Dependency ELF64 `.hsaco` Code Object V5 Loader
+//         + `.cubin` Section Inspector + Linux `/dev/kfd` Bare-Metal Launcher
+// ============================================================================
+
+struct Elf64Ehdr {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+};
+static_assert(sizeof(Elf64Ehdr) == 64, "ELF64 header must be 64 bytes");
+
+struct Elf64Phdr {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+};
+static_assert(sizeof(Elf64Phdr) == 56, "ELF64 program header must be 56 bytes");
+
+struct Elf64Shdr {
+    uint32_t sh_name;
+    uint32_t sh_type;
+    uint64_t sh_flags;
+    uint64_t sh_addr;
+    uint64_t sh_offset;
+    uint64_t sh_size;
+    uint32_t sh_link;
+    uint32_t sh_info;
+    uint64_t sh_addralign;
+    uint64_t sh_entsize;
+};
+static_assert(sizeof(Elf64Shdr) == 64, "ELF64 section header must be 64 bytes");
+
+struct Elf64Sym {
+    uint32_t st_name;
+    uint8_t  st_info;
+    uint8_t  st_other;
+    uint16_t st_shndx;
+    uint64_t st_value;
+    uint64_t st_size;
+};
+static_assert(sizeof(Elf64Sym) == 24, "ELF64 symbol entry must be 24 bytes");
+
+// Exact 64-byte AMDGPU HSA Code Object V5 Hardware Kernel Descriptor (`amdhsa_kernel_descriptor_t`)
+struct AmdhsaKernelDescriptor {
+    uint32_t group_segment_fixed_size;
+    uint32_t private_segment_fixed_size;
+    uint32_t kernarg_size;
+    uint32_t reserved0;
+    int64_t  kernel_code_entry_byte_offset;
+    uint8_t  reserved1[20];
+    uint32_t compute_pgm_rsrc3;
+    uint32_t compute_pgm_rsrc1;
+    uint32_t compute_pgm_rsrc2;
+    uint16_t kernel_code_properties;
+    uint16_t kernarg_preload;
+    uint8_t  reserved2[4];
+};
+static_assert(sizeof(AmdhsaKernelDescriptor) == 64, "amdhsa_kernel_descriptor_t must be exactly 64 bytes");
+
+static constexpr uint16_t kElfMachineAmdgpu = 0x00E0u; // EM_AMDGPU (224)
+static constexpr uint16_t kElfMachineCuda   = 0x00BEu; // EM_CUDA (190)
+static constexpr uint32_t kElfPtLoad        = 1u;
+static constexpr uint32_t kElfShtSymtab     = 2u;
+static constexpr uint32_t kElfShtDynsym     = 11u;
+
+struct HsacoLoadSegment {
+    uint64_t vaddr = 0ull;
+    uint64_t offset = 0ull;
+    uint64_t filesz = 0ull;
+    uint64_t memsz = 0ull;
+    uint32_t flags = 0u;
+};
+
+struct HsacoKernelEntry {
+    std::string            name;
+    uint64_t               kd_vaddr = 0ull;
+    uint64_t               entry_vaddr = 0ull;
+    AmdhsaKernelDescriptor kd{};
+};
+
+struct HsacoParsedImage {
+    uint32_t                               e_flags = 0u;
+    uint64_t                               min_vaddr = 0ull;
+    uint64_t                               max_vaddr = 0ull;
+    std::vector<HsacoLoadSegment>          load_segments;
+    std::vector<HsacoKernelEntry>          kernels;
+    std::unordered_map<std::string, size_t> kernel_index;
+
+    uint64_t image_span_bytes() const {
+        return (max_vaddr > min_vaddr) ? (max_vaddr - min_vaddr) : 0ull;
+    }
+
+    // O(1) hash lookup (replaces O(K) linear scan)
+    const HsacoKernelEntry* find_kernel(const char* name) const {
+        if (!name) return nullptr;
+        auto it = kernel_index.find(name);
+        return (it != kernel_index.end()) ? &kernels[it->second] : nullptr;
+    }
+};
+
+// Parse raw ELF64 `.hsaco` image in pure C++ (zero libelf, zero libhsa, zero libamdhip64)
+inline bool parse_hsaco_elf64(const void* image, size_t bytes, HsacoParsedImage& out, std::string& out_err) {
+    out = HsacoParsedImage{};
+    if (!image || bytes < sizeof(Elf64Ehdr)) {
+        out_err = "ELF64 image too small";
+        return false;
+    }
+    const auto* raw = static_cast<const uint8_t*>(image);
+    Elf64Ehdr eh{};
+    std::memcpy(&eh, raw, sizeof(eh));
+    if (eh.e_ident[0] != 0x7Fu || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') {
+        out_err = "Invalid ELF magic";
+        return false;
+    }
+    if (eh.e_ident[4] != 2u || eh.e_machine != kElfMachineAmdgpu) {
+        out_err = "Not an ELF64 AMDGPU (.hsaco) code object";
+        return false;
+    }
+    out.e_flags = eh.e_flags;
+
+    // 1. Collect PT_LOAD segments
+    if (eh.e_phnum == 0u || eh.e_phentsize < sizeof(Elf64Phdr) ||
+        eh.e_phoff + static_cast<uint64_t>(eh.e_phnum) * eh.e_phentsize > bytes) {
+        out_err = "Invalid ELF64 program header table";
+        return false;
+    }
+    bool first_load = true;
+    for (uint16_t i = 0u; i < eh.e_phnum; ++i) {
+        Elf64Phdr ph{};
+        std::memcpy(&ph, raw + eh.e_phoff + static_cast<size_t>(i) * eh.e_phentsize, sizeof(ph));
+        if (ph.p_type != kElfPtLoad || ph.p_memsz == 0ull) continue;
+        if (ph.p_offset + ph.p_filesz > bytes) {
+            out_err = "PT_LOAD segment exceeds file size";
+            return false;
+        }
+        out.load_segments.push_back(HsacoLoadSegment{ph.p_vaddr, ph.p_offset, ph.p_filesz, ph.p_memsz, ph.p_flags});
+        if (first_load) {
+            out.min_vaddr = ph.p_vaddr;
+            out.max_vaddr = ph.p_vaddr + ph.p_memsz;
+            first_load = false;
+        } else {
+            if (ph.p_vaddr < out.min_vaddr) out.min_vaddr = ph.p_vaddr;
+            if (ph.p_vaddr + ph.p_memsz > out.max_vaddr) out.max_vaddr = ph.p_vaddr + ph.p_memsz;
+        }
+    }
+    if (out.load_segments.empty()) {
+        out_err = "No PT_LOAD segments in .hsaco";
+        return false;
+    }
+
+    auto vaddr_to_file_off = [&](uint64_t va, size_t need, size_t& out_off) -> bool {
+        for (const auto& s : out.load_segments) {
+            if (va >= s.vaddr && va + need <= s.vaddr + s.filesz) {
+                out_off = static_cast<size_t>(s.offset + (va - s.vaddr));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 2. Scan SHT_DYNSYM / SHT_SYMTAB for exported `<kernel>.kd` 64-byte descriptors
+    if (eh.e_shnum == 0u || eh.e_shentsize < sizeof(Elf64Shdr) ||
+        eh.e_shoff + static_cast<uint64_t>(eh.e_shnum) * eh.e_shentsize > bytes) {
+        out_err = "Invalid ELF64 section header table";
+        return false;
+    }
+    auto read_shdr = [&](uint32_t idx, Elf64Shdr& sh) -> bool {
+        if (idx >= eh.e_shnum) return false;
+        std::memcpy(&sh, raw + eh.e_shoff + static_cast<size_t>(idx) * eh.e_shentsize, sizeof(sh));
+        return true;
+    };
+
+    for (uint32_t s = 0u; s < eh.e_shnum; ++s) {
+        Elf64Shdr sh{};
+        if (!read_shdr(s, sh)) continue;
+        if (sh.sh_type != kElfShtDynsym && sh.sh_type != kElfShtSymtab) continue;
+        if (sh.sh_entsize < sizeof(Elf64Sym) || sh.sh_offset + sh.sh_size > bytes) continue;
+
+        Elf64Shdr str_sh{};
+        if (!read_shdr(sh.sh_link, str_sh) || str_sh.sh_offset + str_sh.sh_size > bytes) continue;
+        const char* strtab = reinterpret_cast<const char*>(raw + str_sh.sh_offset);
+        const size_t strsz = static_cast<size_t>(str_sh.sh_size);
+
+        const size_t n_syms = static_cast<size_t>(sh.sh_size / sh.sh_entsize);
+        for (size_t i = 0u; i < n_syms; ++i) {
+            Elf64Sym sym{};
+            std::memcpy(&sym, raw + sh.sh_offset + i * sh.sh_entsize, sizeof(sym));
+            if (sym.st_name == 0u || sym.st_name >= strsz) continue;
+            const char* nm = strtab + sym.st_name;
+            size_t nlen = 0u;
+            while (sym.st_name + nlen < strsz && nm[nlen] != '\0') ++nlen;
+            if (nlen <= 3u || std::memcmp(nm + nlen - 3u, ".kd", 3u) != 0) continue;
+
+            std::string kname(nm, nlen - 3u);
+            if (out.kernel_index.find(kname) != out.kernel_index.end()) continue; // O(1) dedup across dynsym/symtab
+
+            size_t kd_file_off = 0u;
+            if (!vaddr_to_file_off(sym.st_value, sizeof(AmdhsaKernelDescriptor), kd_file_off)) continue;
+
+            HsacoKernelEntry ent{};
+            ent.name = kname;
+            ent.kd_vaddr = sym.st_value;
+            std::memcpy(&ent.kd, raw + kd_file_off, sizeof(ent.kd));
+            ent.entry_vaddr = static_cast<uint64_t>(
+                static_cast<int64_t>(sym.st_value) + ent.kd.kernel_code_entry_byte_offset);
+            out.kernel_index.emplace(std::move(kname), out.kernels.size());
+            out.kernels.push_back(std::move(ent));
+        }
+    }
+
+    if (out.kernels.empty()) {
+        out_err = "No .kd kernel descriptors found in .hsaco";
+        return false;
+    }
+    return true;
+}
+
+// Plain C-ABI summary returned by `chrono_shim_parse_hsaco_elf`
+struct HsacoElfSummary {
+    int32_t  ok;
+    uint32_t e_flags;
+    uint32_t num_segments;
+    uint32_t num_kernels;
+    uint64_t image_span_bytes;
+    uint32_t first_lds_bytes;
+    uint32_t first_scratch_bytes;
+    uint32_t first_kernarg_size;
+    uint32_t first_wave32;
+    uint64_t first_kd_vaddr;
+    uint64_t first_entry_vaddr;
+    char     first_kernel_name[96];
+    char     error[128];
+};
+
+// Complete Linux `/dev/kfd` bare-metal launcher (zero libamdhip64.so, zero libhsa-runtime64.so)
+struct KfdIoctlUnmapMemoryArgs {
+    uint64_t handle;
+    uint64_t device_ids_array_ptr;
+    uint32_t n_devices;
+    uint32_t n_success;
+};
+struct KfdIoctlFreeMemoryArgs {
+    uint64_t handle;
+};
+#ifdef __linux__
+static constexpr unsigned long kAmdKfdIocFreeMemoryOfGpu =
+    _IOW('K', 0x17, KfdIoctlFreeMemoryArgs);
+static constexpr unsigned long kAmdKfdIocUnmapMemoryFromGpu =
+    _IOWR('K', 0x19, KfdIoctlUnmapMemoryArgs);
+#endif
+
+inline uint32_t discover_first_kfd_gpu_id() {
+#ifdef __linux__
+    if (DIR* d = ::opendir("/sys/class/kfd/kfd/topology/nodes")) {
+        uint32_t best_id = 0u;
+        while (struct dirent* e = ::readdir(d)) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            char path[256];
+            std::snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%s/gpu_id", e->d_name);
+            if (FILE* f = std::fopen(path, "r")) {
+                unsigned long gid = 0ul;
+                if (std::fscanf(f, "%lu", &gid) == 1 && gid > 0ul) {
+                    best_id = static_cast<uint32_t>(gid);
+                }
+                std::fclose(f);
+            }
+            if (best_id > 0u) break;
+        }
+        ::closedir(d);
+        return best_id;
+    }
+#endif
+    return 0u;
 }
 
 } // namespace baremetal

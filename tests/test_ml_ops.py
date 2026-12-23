@@ -25,6 +25,7 @@ from chrono_engine.ml_ops import (
     ref_dwconv1d_ln,
     ref_hcd_full_pass,
     ref_kron_fwht64,
+    ref_linear_scan,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
@@ -85,10 +86,13 @@ def test_precision_policy_and_ptx_fallback(tmp_path: Path) -> None:
     assert resolve_cuda_ptx_fallback_arch("sm_120", ["sm_75", "sm_80", "sm_89", "sm_90"]) == "compute_90"
     assert resolve_cuda_ptx_fallback_arch("sm_120", ["sm_80", "sm_90", "sm_120"]) == "sm_120"
 
-    # Persistent per-arch GEMM tile autotuner JSON round-trip
+    # Persistent per-arch GEMM tile autotuner JSON round-trip + 12-CU APU gate
     cache_p = tmp_path / "gemm_autotune.json"
     default_rdna2 = get_recommended_gemm_tile("gfx1032", 320, 256, 256, cache_path=cache_p)
     assert default_rdna2.isa_path == "v_dot2c_f32_f16"
+    assert get_recommended_gemm_tile("gfx1032", 512, 256, 256, cu_count=12, cache_path=cache_p).bm == 64
+    assert get_recommended_gemm_tile("gfx1032", 512, 256, 256, cu_count=32, cache_path=cache_p).bm == 128
+    assert get_recommended_gemm_tile("gfx1035", 1024, 256, 256, cu_count=12, cache_path=cache_p).bm == 64
     custom = GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="v_dot2c_f32_f16", tflops_measured=18.7)
     save_gemm_autotune_cache("gfx1032", 320, 256, 256, custom, path=cache_p)
     loaded = get_recommended_gemm_tile("gfx1032", 320, 256, 256, cache_path=cache_p)
@@ -237,5 +241,42 @@ def test_gpu_ml_ops_selftest_all_12_kernels() -> None:
         assert results["unpack_bitplane_bf16"]["bf16_bit_diff"] == 0
         assert results["hcd128_and_sparse_delta"]["bit_diff"] == 0
         assert results["hcd128_and_sparse_delta"]["flip_cnt_diff"] == 0
+        assert results["linear_scan"]["pass"] is True
+        s0 = ops.get_stream()
+        assert s0 != 0
+        ops.set_stream(0)
+        assert ops.get_stream() == s0
+    finally:
+        ops.close()
+
+
+def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
+    """Exact O(B*D*T) Wave32 parallel associative scan parity across non-aligned T & both layouts."""
+    rng = np.random.default_rng(1234)
+    # CPU reference sanity check: geometric series h[t] = a*h[t-1] + 1
+    a0 = np.full((2, 4, 35), 0.5, dtype=np.float32)
+    b0 = np.ones((2, 4, 35), dtype=np.float32)
+    h0 = ref_linear_scan(a0, b0, channel_first=True)
+    expected_last = float(2.0 * (1.0 - 0.5**35))
+    assert float(h0[0, 0, -1]) == pytest.approx(expected_last, rel=1e-6)
+
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=32.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+
+    try:
+        for T in (17, 32, 64, 128, 300):
+            a_cf = rng.uniform(0.4, 0.98, size=(4, 32, T)).astype(np.float32)
+            b_cf = rng.standard_normal((4, 32, T)).astype(np.float32) * 0.2
+            hg_cf = ops.linear_scan(a_cf, b_cf, channel_first=True)
+            hr_cf = ref_linear_scan(a_cf, b_cf, channel_first=True)
+            assert float(np.max(np.abs(hg_cf - hr_cf))) < 1e-4, f"channel_first mismatch at T={T}"
+
+            a_cl = np.ascontiguousarray(np.transpose(a_cf, (0, 2, 1)))
+            b_cl = np.ascontiguousarray(np.transpose(b_cf, (0, 2, 1)))
+            hg_cl = ops.linear_scan(a_cl, b_cl, channel_first=False)
+            hr_cl = ref_linear_scan(a_cl, b_cl, channel_first=False)
+            assert float(np.max(np.abs(hg_cl - hr_cl))) < 1e-4, f"channel_last mismatch at T={T}"
     finally:
         ops.close()

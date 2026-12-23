@@ -1,14 +1,17 @@
 """ChronoEngine — Bare-Metal Multi-Vendor Zero-Copy GPU Compute & ML/AI Engine.
 
 The pure, physics-free compute core behind `phystools/Chrono` (MITNC-1.0):
-  - `ChronoMLOps`: 12 single-pass, minimal-R/W, zero-spill CUDA/ROCm/Metal ML/AI kernels
+  - `ChronoMLOps`: 13 single-pass, minimal-R/W, zero-spill CUDA/ROCm/Metal ML/AI kernels
+    (including exact O(B*D*T) Wave32 parallel associative linear scan)
   - `ChronoVM`: single-launch persistent GPU bytecode mega-kernel (`0 us` inter-op dispatch)
   - `Chrono-ASM` (`chrono_engine.isa`): zero-compiler pure-Python RDNA2 binary `.hsaco`
-    encoder, 8-arch hand-scheduled AMDGPU ASM (`llvm-mc`), and direct NVIDIA PTX 8.x emitter
+    encoder (6 ML kernels, 0 B spills), clean-room NVIDIA PTX -> RDNA2 Wave32 cross-ISA
+    compiler, 8-arch hand-scheduled AMDGPU ASM (`llvm-mc`), and direct NVIDIA PTX 8.x emitter
   - `ChronoHybridAutogradBridge`: flat-arena GPU backbone <-> PyTorch autograd head bridge
   - `DualGpuPipeline`, `AsyncLayerPipeline`, `PinnedRingPrefetcher`, `MemmapFP16Bank`
-  - `ChronoDropInShim` (`256.5 KB` CUDA/HIP drop-in C-ABI), Vulkan 1.4 compute queues,
-    Linux `/dev/kfd` AQL & `/dev/nvidia*` QMD headers, and read-only Windows WDDM inspector
+  - `ChronoDropInShim` (`123 KB` pure-compute CUDA Driver + Runtime + HIP C-ABI drop-in
+    with CUDA Graph capture/replay, direct PTX loading on AMD GPUs, and zero-dependency
+    C++ ELF64 `.hsaco` KFD loader — zero graphics rendering APIs)
   - `verify_against_torch` & `run_ml_selftest`: one-line forward/backward gradcheck & parity
 
 Zero hard `torch` import at module load time.
@@ -34,6 +37,7 @@ from .autotune import (
 from .build_cli import build_native, detect_build_backend
 from .dropin import (
     ChronoDropInShim,
+    HsacoElfInfo,
     probe_linux_baremetal,
     probe_vulkan_compute,
     run_vulkan_compute_selftest,
@@ -43,7 +47,9 @@ from .isa import (
     AmdgpuIsaRunner,
     Rdna2Assembler,
     emit_ptx_module,
+    emit_rdna2_ml_suite_hsaco,
     emit_rdna2_suite_hsaco,
+    translate_ptx_to_rdna2_hsaco,
 )
 from .ml_ops import (
     ChronoArenaSlice,
@@ -54,6 +60,7 @@ from .ml_ops import (
     ref_dwconv1d_ln,
     ref_hcd_full_pass,
     ref_kron_fwht64,
+    ref_linear_scan,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
@@ -94,6 +101,7 @@ __all__ = [
     "DualGpuPipeline",
     "GemmTileConfig",
     "GpuProfile",
+    "HsacoElfInfo",
     "HybridStepStats",
     "MemmapFP16Bank",
     "ParityReport",
@@ -111,6 +119,7 @@ __all__ = [
     "detect_build_backend",
     "detect_gpu_profile",
     "emit_ptx_module",
+    "emit_rdna2_ml_suite_hsaco",
     "emit_rdna2_suite_hsaco",
     "ensure_contiguous",
     "gemm_autotune_cache_path",
@@ -126,6 +135,7 @@ __all__ = [
     "ref_dwconv1d_ln",
     "ref_hcd_full_pass",
     "ref_kron_fwht64",
+    "ref_linear_scan",
     "ref_residual_layernorm",
     "ref_residual_rmsnorm",
     "ref_scale_orient_1pass",
@@ -139,5 +149,6 @@ __all__ = [
     "safe_softplus",
     "save_gemm_autotune_cache",
     "shared_lib_path",
+    "translate_ptx_to_rdna2_hsaco",
     "verify_against_torch",
 ]

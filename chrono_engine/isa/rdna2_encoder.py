@@ -326,6 +326,9 @@ class Rdna2Assembler:
     def s_endpgm(self) -> None:
         self._sopp(1, 0)
 
+    def s_barrier(self) -> None:
+        self._sopp(10, 0)
+
     def s_branch(self, label_name: str) -> None:
         self._sopp_branch(2, label_name)
 
@@ -409,8 +412,23 @@ class Rdna2Assembler:
     def s_sub_u32(self, sdst: int, ssrc0: int, ssrc1: int) -> None:
         self._sop2(1, sdst, ssrc0, ssrc1)
 
+    def s_and_b32(self, sdst: int, ssrc0: int, ssrc1: int, literal: int | None = None) -> None:
+        self._sop2(14, sdst, ssrc0, ssrc1, literal)
+
+    def s_or_b32(self, sdst: int, ssrc0: int, ssrc1: int, literal: int | None = None) -> None:
+        self._sop2(16, sdst, ssrc0, ssrc1, literal)
+
+    def s_xor_b32(self, sdst: int, ssrc0: int, ssrc1: int, literal: int | None = None) -> None:
+        self._sop2(18, sdst, ssrc0, ssrc1, literal)
+
+    def s_andn2_b32(self, sdst: int, ssrc0: int, ssrc1: int) -> None:
+        self._sop2(20, sdst, ssrc0, ssrc1)
+
     def s_lshl_b32(self, sdst: int, ssrc0: int, ssrc1: int) -> None:
         self._sop2(30, sdst, ssrc0, ssrc1)
+
+    def s_lshr_b32(self, sdst: int, ssrc0: int, ssrc1: int) -> None:
+        self._sop2(32, sdst, ssrc0, ssrc1)
 
     def s_mul_i32(self, sdst: int, ssrc0: int, ssrc1: int) -> None:
         self._sop2(38, sdst, ssrc0, ssrc1)
@@ -424,6 +442,40 @@ class Rdna2Assembler:
     def v_mov_b32(self, vdst: int, src0: int, literal: int | None = None) -> None:
         self._vop1(1, vdst, src0, literal)
 
+    def v_readfirstlane_b32(self, sdst: int, vsrc0: int) -> None:
+        self._vop1(2, sdst, v_reg(vsrc0) if vsrc0 < 256 else vsrc0)
+
+    def v_cvt_f32_i32(self, vdst: int, src0: int) -> None:
+        self._vop1(5, vdst, src0)
+
+    def v_cvt_f32_u32(self, vdst: int, src0: int) -> None:
+        self._vop1(6, vdst, src0)
+
+    def v_cvt_u32_f32(self, vdst: int, src0: int) -> None:
+        self._vop1(7, vdst, src0)
+
+    def v_cvt_i32_f32(self, vdst: int, src0: int) -> None:
+        self._vop1(8, vdst, src0)
+
+    def v_exp_f32(self, vdst: int, src0: int) -> None:
+        """Base-2 exponential `2^src0` (`v_exp_f32_e32`)."""
+        self._vop1(0x25, vdst, src0)
+
+    def v_log_f32(self, vdst: int, src0: int) -> None:
+        """Base-2 logarithm `log2(src0)` (`v_log_f32_e32`)."""
+        self._vop1(0x27, vdst, src0)
+
+    def v_rcp_f32(self, vdst: int, src0: int) -> None:
+        """Reciprocal `1.0 / src0` (`v_rcp_f32_e32`)."""
+        self._vop1(0x2A, vdst, src0)
+
+    def v_rsq_f32(self, vdst: int, src0: int) -> None:
+        """Reciprocal square root `1.0 / sqrt(src0)` (`v_rsq_f32_e32`)."""
+        self._vop1(0x2E, vdst, src0)
+
+    def v_not_b32(self, vdst: int, src0: int) -> None:
+        self._vop1(0x37, vdst, src0)
+
     # --- VOP2 (32-bit + optional literal) ---
     def _vop2(self, op: int, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._emit32(((op & 0x3F) << 25) | ((vdst & 0xFF) << 17) | ((vsrc1 & 0xFF) << 9) | (src0 & 0x1FF))
@@ -436,54 +488,109 @@ class Rdna2Assembler:
     def v_dot2c_f32_f16(self, vdst: int, src0: int, vsrc1: int) -> None:
         self._vop2(2, vdst, src0, vsrc1)
 
-    def v_add_f32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(3, vdst, src0, vsrc1)
+    def v_add_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(3, vdst, src0, vsrc1, literal)
 
-    def v_sub_f32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(4, vdst, src0, vsrc1)
+    def v_sub_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(4, vdst, src0, vsrc1, literal)
+
+    def v_subrev_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(5, vdst, src0, vsrc1, literal)
 
     def v_mul_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._vop2(8, vdst, src0, vsrc1, literal)
 
-    def v_max_f32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(16, vdst, src0, vsrc1)
+    def v_min_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(15, vdst, src0, vsrc1, literal)
 
-    def v_lshrrev_b32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(22, vdst, src0, vsrc1)
+    def v_max_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(16, vdst, src0, vsrc1, literal)
 
-    def v_lshlrev_b32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(26, vdst, src0, vsrc1)
+    def v_lshrrev_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(22, vdst, src0, vsrc1, literal)
 
-    def v_and_b32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(27, vdst, src0, vsrc1)
+    def v_lshlrev_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(26, vdst, src0, vsrc1, literal)
 
-    def v_or_b32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(28, vdst, src0, vsrc1)
+    def v_and_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(27, vdst, src0, vsrc1, literal)
 
-    def v_xor_b32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(29, vdst, src0, vsrc1)
+    def v_or_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(28, vdst, src0, vsrc1, literal)
 
-    def v_add_nc_u32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(37, vdst, src0, vsrc1)
+    def v_xor_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(29, vdst, src0, vsrc1, literal)
+
+    def v_add_nc_u32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(37, vdst, src0, vsrc1, literal)
+
+    def v_sub_nc_u32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(38, vdst, src0, vsrc1, literal)
+
+    def v_subrev_nc_u32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(39, vdst, src0, vsrc1, literal)
 
     def v_add_co_ci_u32(self, vdst: int, src0: int, vsrc1: int) -> None:
         """VOP2 `v_add_co_ci_u32_e32 vdst, vcc_lo, src0, vsrc1, vcc_lo`."""
         self._vop2(40, vdst, src0, vsrc1)
 
-    def v_fmac_f32(self, vdst: int, src0: int, vsrc1: int) -> None:
-        self._vop2(43, vdst, src0, vsrc1)
+    def v_fmac_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        self._vop2(43, vdst, src0, vsrc1, literal)
 
     # --- VOP3 / VOP3b (64-bit) ---
-    def _vop3(self, op: int, vdst: int, src0: int, src1: int, src2: int = 0, sdst: int = 0) -> None:
+    def _vop3(
+        self,
+        op: int,
+        vdst: int,
+        src0: int,
+        src1: int,
+        src2: int = 0,
+        sdst: int = 0,
+        neg_mask: int = 0,
+    ) -> None:
         dw0 = (0x35 << 26) | ((op & 0x3FF) << 16) | ((sdst & 0x7F) << 8) | (vdst & 0xFF)
-        dw1 = ((src2 & 0x1FF) << 18) | ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
+        dw1 = ((neg_mask & 0x7) << 29) | ((src2 & 0x1FF) << 18) | ((src1 & 0x1FF) << 9) | (src0 & 0x1FF)
         self._emit64(dw0, dw1)
+
+    def v_cmp_lt_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x001, sdst, src0, src1, 0, 0)
+
+    def v_cmp_eq_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x002, sdst, src0, src1, 0, 0)
+
+    def v_cmp_le_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x003, sdst, src0, src1, 0, 0)
+
+    def v_cmp_gt_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x004, sdst, src0, src1, 0, 0)
+
+    def v_cmp_ge_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x006, sdst, src0, src1, 0, 0)
+
+    def v_cmp_neq_f32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x00D, sdst, src0, src1, 0, 0)
 
     def v_cmp_lt_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
         self._vop3(0x0C1, sdst, src0, src1, 0, 0)
 
+    def v_cmp_eq_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x0C2, sdst, src0, src1, 0, 0)
+
+    def v_cmp_le_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x0C3, sdst, src0, src1, 0, 0)
+
+    def v_cmp_gt_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x0C4, sdst, src0, src1, 0, 0)
+
+    def v_cmp_ne_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x0C5, sdst, src0, src1, 0, 0)
+
     def v_cmp_ge_u32_e64(self, sdst: int, src0: int, src1: int) -> None:
         self._vop3(0x0C6, sdst, src0, src1, 0, 0)
+
+    def v_cndmask_b32_e64(self, vdst: int, src0: int, src1: int, ssrc2: int) -> None:
+        """Select `src1` when predicate bit in `ssrc2` is 1, else `src0`."""
+        self._vop3(0x101, vdst, src0, src1, ssrc2, 0)
 
     def v_add_co_u32(self, vdst: int, sdst: int, src0: int, src1: int) -> None:
         self._vop3(0x30F, vdst, src0, src1, 0, sdst)
@@ -491,11 +598,36 @@ class Rdna2Assembler:
     def v_add_co_ci_u32_e64(self, vdst: int, sdst: int, src0: int, src1: int, carry_in: int = SGPR_VCC_LO) -> None:
         self._vop3(0x128, vdst, src0, src1, carry_in, sdst)
 
-    def v_fma_f32(self, vdst: int, src0: int, src1: int, src2: int) -> None:
-        self._vop3(0x14B, vdst, src0, src1, src2, 0)
+    def v_fma_f32(self, vdst: int, src0: int, src1: int, src2: int, neg_mask: int = 0) -> None:
+        self._vop3(0x14B, vdst, src0, src1, src2, 0, neg_mask=neg_mask)
+
+    def v_mul_lo_u32(self, vdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x169, vdst, src0, src1, 0, 0)
 
     def v_mad_u64_u32(self, vdst_pair: int, sdst: int, src0: int, src1: int, src2_pair: int) -> None:
         self._vop3(0x176, vdst_pair, src0, src1, src2_pair, sdst)
+
+    def v_readlane_b32(self, sdst: int, vsrc0: int, lane: int) -> None:
+        self._vop3(0x360, sdst, v_reg(vsrc0) if vsrc0 < 256 else vsrc0, lane, 0, 0)
+
+    def v_writelane_b32(self, vdst: int, ssrc0: int, lane: int) -> None:
+        self._vop3(0x361, vdst, ssrc0, lane, 0, 0)
+
+    def v_mbcnt_lo_u32_b32(self, vdst: int, src0: int, src1: int) -> None:
+        self._vop3(0x365, vdst, src0, src1, 0, 0)
+
+    # --- DS Wave32 Register Shuffle (Zero LDS Required!) ---
+    def ds_swizzle_b32(self, vdst: int, vsrc: int, swizzle_offset: int) -> None:
+        """RDNA2 Wave32 hardware lane swizzle (`0 B` LDS, verified against llvm-mc gfx1032)."""
+        dw0 = 0xD8D40000 | (swizzle_offset & 0xFFFF)
+        dw1 = ((vdst & 0xFF) << 24) | (vsrc & 0xFF)
+        self._emit64(dw0, dw1)
+
+    def ds_swizzle_xor(self, vdst: int, vsrc: int, xor_mask: int) -> None:
+        """Wave32 XOR butterfly shuffle `lane ^ xor_mask` (`xor_mask` in 0..31, 0 B LDS)."""
+        if not (0 <= xor_mask <= 31):
+            raise ValueError(f"Wave32 ds_swizzle_xor mask must be in [0, 31], got {xor_mask}")
+        self.ds_swizzle_b32(vdst, vsrc, 0x001F | ((xor_mask & 0x1F) << 10))
 
     # --- FLAT / GLOBAL (64-bit) ---
     def _global_mem(self, op: int, vaddr: int, vdst: int = 0, vdata: int = 0, offset: int = 0, saddr: int = SGPR_NULL) -> None:
@@ -1096,6 +1228,265 @@ def build_rdna2_axpby_relu_spec(block_size: int = 256) -> Rdna2KernelSpec:
     )
 
 
+def build_rdna2_silu_spec(block_size: int = 256) -> Rdna2KernelSpec:
+    """Assemble `chrono_isa_silu_f32(x, out, n)` in pure Python (0 B LDS, 0 B spill).
+
+    Computes `out[i] = x[i] / (1.0f + exp(-x[i]))` using hardware `v_exp_f32`
+    (`2^(-log2(e) * x)`) and `v_rcp_f32`.
+    """
+    blk_shift = _block_shift_from_size(block_size)
+    asm = Rdna2Assembler()
+    neg_log2_e = struct.unpack("<I", struct.pack("<f", -1.4426950408889634))[0]
+
+    # Kernarg: 0x00=x, 0x08=out, 0x10=n
+    asm.s_load_dwordx4(s_reg(0), s_reg(4), 0x00)   # s[0:1]=x, s[2:3]=out
+    asm.s_load_dword(s_reg(8), s_reg(4), 0x10)     # s8=n
+    asm.s_lshl_b32(s_reg(6), s_reg(6), imm_int(blk_shift))
+    asm.s_waitcnt(lgkmcnt=0)
+
+    asm.s_cmp_ge_u32(s_reg(6), s_reg(8))
+    asm.s_cbranch_scc1("done")
+
+    asm.v_add_nc_u32(0, s_reg(6), 0)
+    asm.v_cmp_lt_u32_e64(SGPR_VCC_LO, v_reg(0), s_reg(8))
+    asm.s_and_saveexec_b32(s_reg(9), SGPR_VCC_LO)
+    asm.s_cbranch_execz("done")
+
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(0), imm_int(4), s_reg(0))
+    asm.global_load_dword(4, 2)
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(0), imm_int(4), s_reg(2))
+    asm.s_waitcnt(vmcnt=0)
+
+    # t = x * (-log2(e)); e = 2^t; sig = 1 / (1 + e); out = x * sig
+    asm.v_mul_f32(5, SRC_LITERAL, 4, literal=neg_log2_e)
+    asm.v_exp_f32(5, v_reg(5))
+    asm.v_add_f32(5, imm_f32(1.0), 5)
+    asm.v_rcp_f32(5, v_reg(5))
+    asm.v_mul_f32(4, v_reg(4), 5)
+    asm.global_store_dword(2, 4)
+
+    asm.label("done")
+    asm.s_endpgm()
+
+    return Rdna2KernelSpec(
+        name="chrono_isa_silu_f32",
+        code=asm.finalize(),
+        args=[
+            Rdna2KernelArg(0, 8, "global_buffer", "global"),
+            Rdna2KernelArg(8, 8, "global_buffer", "global"),
+            Rdna2KernelArg(16, 4, "by_value"),
+        ],
+        kernarg_size=24,
+        vgpr_count=8,
+        sgpr_count=16,
+        group_segment_fixed_size=0,
+        private_segment_fixed_size=0,
+        max_flat_workgroup_size=block_size,
+    )
+
+
+def build_rdna2_fwht64_spec() -> Rdna2KernelSpec:
+    """Assemble register-resident 64-point FWHT `chrono_isa_fwht64_f32(x, out, n_rows, scale)` in pure Python!
+
+    Launch with `block = (32, 1, 1)` and `grid = (n_rows, 1, 1)`.
+    Each Wave32 workgroup holds all 64 floats across 32 lanes (2 floats/lane: `v4=x[lane]`,
+    `v5=x[lane+32]`) and executes all 6 butterfly stages in registers via hardware
+    `ds_swizzle_b32` XOR swaps (`0 B` LDS, `0 B` spills, `0` compilers!).
+    """
+    asm = Rdna2Assembler()
+
+    # Entry ABI: s[4:5]=kernarg, s6=row_idx (workgroup_id_x), v0=lane (0..31)
+    # Kernarg: 0x00=x, 0x08=out, 0x10=n_rows(u32), 0x14=scale(f32)
+    asm.s_load_dwordx4(s_reg(0), s_reg(4), 0x00)   # s[0:1]=x, s[2:3]=out
+    asm.s_load_dwordx2(s_reg(8), s_reg(4), 0x10)   # s8=n_rows, s9=scale
+    asm.s_waitcnt(lgkmcnt=0)
+
+    asm.s_cmp_ge_u32(s_reg(6), s_reg(8))
+    asm.s_cbranch_scc1("done")
+
+    # row_elem_base = row * 64; lane_idx = row*64 + lane
+    asm.s_lshl_b32(s_reg(10), s_reg(6), imm_int(6))
+    asm.v_add_nc_u32(1, s_reg(10), 0)  # v1 = row*64 + lane
+
+    # Load v4 = x[row*64 + lane], v5 = x[row*64 + lane + 32] (offset +128 B)
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(1), imm_int(4), s_reg(0))
+    asm.global_load_dword(4, 2, offset=0)
+    asm.global_load_dword(5, 2, offset=128)
+    # Precompute &out[row*64 + lane] while loads are in flight
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(1), imm_int(4), s_reg(2))
+    asm.s_waitcnt(vmcnt=0)
+
+    # Stages 1..5: Wave32 XOR butterflies (masks 1, 2, 4, 8, 16) via hardware ds_swizzle_b32!
+    for mask in (1, 2, 4, 8, 16):
+        asm.ds_swizzle_xor(6, 4, mask)
+        asm.ds_swizzle_xor(7, 5, mask)
+        asm.v_and_b32(8, imm_int(mask), 0)
+        asm.v_cmp_ne_u32_e64(s_reg(11), v_reg(8), imm_int(0))  # s11 = ((lane & mask) != 0)
+        asm.s_waitcnt(lgkmcnt=0)
+        # If (lane & mask) == 0: val = val + peer; else: val = peer - val
+        asm.v_add_f32(8, v_reg(4), 6)     # a_plus = v4 + peer4
+        asm.v_sub_f32(9, v_reg(6), 4)     # a_minus = peer4 - v4
+        asm.v_cndmask_b32_e64(4, v_reg(8), v_reg(9), s_reg(11))
+        asm.v_add_f32(8, v_reg(5), 7)     # b_plus = v5 + peer5
+        asm.v_sub_f32(9, v_reg(7), 5)     # b_minus = peer5 - v5
+        asm.v_cndmask_b32_e64(5, v_reg(8), v_reg(9), s_reg(11))
+
+    # Stage 6 (stride 32): exact in-lane cross butterfly (v4+v5, v4-v5)
+    asm.v_add_f32(6, v_reg(4), 5)
+    asm.v_sub_f32(7, v_reg(4), 5)
+
+    # Apply normalization scale (e.g. 0.125f = 1/sqrt(64) or 1.0f)
+    asm.v_mul_f32(6, s_reg(9), 6)
+    asm.v_mul_f32(7, s_reg(9), 7)
+
+    asm.global_store_dword(2, 6, offset=0)
+    asm.global_store_dword(2, 7, offset=128)
+
+    asm.label("done")
+    asm.s_endpgm()
+
+    return Rdna2KernelSpec(
+        name="chrono_isa_fwht64_f32",
+        code=asm.finalize(),
+        args=[
+            Rdna2KernelArg(0, 8, "global_buffer", "global"),
+            Rdna2KernelArg(8, 8, "global_buffer", "global"),
+            Rdna2KernelArg(16, 4, "by_value"),
+            Rdna2KernelArg(20, 4, "by_value"),
+        ],
+        kernarg_size=24,
+        vgpr_count=16,
+        sgpr_count=16,
+        group_segment_fixed_size=0,
+        private_segment_fixed_size=0,
+        max_flat_workgroup_size=32,
+    )
+
+
+def build_rdna2_unperm_bitpack_spec() -> Rdna2KernelSpec:
+    """Assemble zero-atomic Wave32 1-bit sign packer `chrono_isa_unperm_bitpack_u32(x, out_u32, n_words)`!
+
+    Launch with `block = (32, 1, 1)` and `grid = (n_words, 1, 1)`.
+    Each Wave32 workgroup loads 32 floats and computes the exact 32-bit sign bitmask
+    in ONE hardware instruction (`v_cmp_ge_f32_e64`), then lane 0 writes the `uint32` word!
+    """
+    asm = Rdna2Assembler()
+
+    # Kernarg: 0x00=x(f32*), 0x08=out(u32*), 0x10=n_words(u32)
+    asm.s_load_dwordx4(s_reg(0), s_reg(4), 0x00)   # s[0:1]=x, s[2:3]=out
+    asm.s_load_dword(s_reg(8), s_reg(4), 0x10)     # s8=n_words
+    asm.s_waitcnt(lgkmcnt=0)
+
+    asm.s_cmp_ge_u32(s_reg(6), s_reg(8))
+    asm.s_cbranch_scc1("done")
+
+    # elem_idx = word_idx * 32 + lane
+    asm.s_lshl_b32(s_reg(9), s_reg(6), imm_int(5))
+    asm.v_add_nc_u32(1, s_reg(9), 0)
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(1), imm_int(4), s_reg(0))
+    asm.global_load_dword(4, 2)
+    asm.s_waitcnt(vmcnt=0)
+
+    # ONE instruction Wave32 ballot: s10[lane] = (x[word*32 + lane] >= 0.0f)
+    asm.v_cmp_ge_f32_e64(s_reg(10), v_reg(4), imm_f32(0.0))
+
+    # Only lane 0 stores out[word_idx] = s10
+    asm.v_cmp_eq_u32_e64(SGPR_VCC_LO, v_reg(0), imm_int(0))
+    asm.s_and_saveexec_b32(s_reg(11), SGPR_VCC_LO)
+    asm.s_cbranch_execz("done")
+
+    asm.v_mov_b32(5, s_reg(6))
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(5), imm_int(4), s_reg(2))
+    asm.v_mov_b32(6, s_reg(10))
+    asm.global_store_dword(2, 6)
+
+    asm.label("done")
+    asm.s_endpgm()
+
+    return Rdna2KernelSpec(
+        name="chrono_isa_unperm_bitpack_u32",
+        code=asm.finalize(),
+        args=[
+            Rdna2KernelArg(0, 8, "global_buffer", "global"),
+            Rdna2KernelArg(8, 8, "global_buffer", "global"),
+            Rdna2KernelArg(16, 4, "by_value"),
+        ],
+        kernarg_size=24,
+        vgpr_count=8,
+        sgpr_count=16,
+        group_segment_fixed_size=0,
+        private_segment_fixed_size=0,
+        max_flat_workgroup_size=32,
+    )
+
+
+def build_rdna2_rmsnorm32_spec() -> Rdna2KernelSpec:
+    """Assemble single-pass Wave32 RMSNorm `chrono_isa_rmsnorm32_f32(x, weight, out, n_rows, eps)`!
+
+    Launch with `block = (32, 1, 1)` and `grid = (n_rows, 1, 1)`.
+    Computes exact `out[r, c] = x[r, c] * rsqrt(mean(x[r]^2) + eps) * weight[c]` for `D = 32`
+    using 5 hardware `ds_swizzle_xor` wave reductions + `v_rsq_f32` (`0 B` LDS, `0 B` spills).
+    """
+    asm = Rdna2Assembler()
+    inv32_bits = struct.unpack("<I", struct.pack("<f", 1.0 / 32.0))[0]
+
+    # Kernarg: 0x00=x, 0x08=weight, 0x10=out, 0x18=n_rows(u32), 0x1C=eps(f32)
+    asm.s_load_dwordx4(s_reg(0), s_reg(4), 0x00)   # s[0:1]=x, s[2:3]=weight
+    asm.s_load_dwordx4(s_reg(8), s_reg(4), 0x10)   # s[8:9]=out, s10=n_rows, s11=eps
+    asm.s_waitcnt(lgkmcnt=0)
+
+    asm.s_cmp_ge_u32(s_reg(6), s_reg(10))
+    asm.s_cbranch_scc1("done")
+
+    asm.s_lshl_b32(s_reg(12), s_reg(6), imm_int(5))  # row * 32
+    asm.v_add_nc_u32(1, s_reg(12), 0)                # v1 = row*32 + lane
+
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(1), imm_int(4), s_reg(0))
+    asm.global_load_dword(4, 2)                      # v4 = x[row, lane]
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(0), imm_int(4), s_reg(2))
+    asm.global_load_dword(5, 2)                      # v5 = weight[lane]
+    asm.v_mad_u64_u32(2, SGPR_VCC_LO, v_reg(1), imm_int(4), s_reg(8))
+    asm.s_waitcnt(vmcnt=0)
+
+    # Wave32 sum-of-squares reduction in registers via ds_swizzle_xor
+    asm.v_mul_f32(6, v_reg(4), 4)                    # v6 = x^2
+    for mask in (16, 8, 4, 2, 1):
+        asm.ds_swizzle_xor(7, 6, mask)
+        asm.s_waitcnt(lgkmcnt=0)
+        asm.v_add_f32(6, v_reg(6), 7)
+
+    # inv_rms = rsqrt(sum_sq * (1/32) + eps)
+    asm.v_mul_f32(6, SRC_LITERAL, 6, literal=inv32_bits)
+    asm.v_add_f32(6, s_reg(11), 6)
+    asm.v_rsq_f32(6, v_reg(6))
+
+    # out = x * inv_rms * weight
+    asm.v_mul_f32(4, v_reg(4), 6)
+    asm.v_mul_f32(4, v_reg(4), 5)
+    asm.global_store_dword(2, 4)
+
+    asm.label("done")
+    asm.s_endpgm()
+
+    return Rdna2KernelSpec(
+        name="chrono_isa_rmsnorm32_f32",
+        code=asm.finalize(),
+        args=[
+            Rdna2KernelArg(0, 8, "global_buffer", "global"),
+            Rdna2KernelArg(8, 8, "global_buffer", "global"),
+            Rdna2KernelArg(16, 8, "global_buffer", "global"),
+            Rdna2KernelArg(24, 4, "by_value"),
+            Rdna2KernelArg(28, 4, "by_value"),
+        ],
+        kernarg_size=32,
+        vgpr_count=8,
+        sgpr_count=16,
+        group_segment_fixed_size=0,
+        private_segment_fixed_size=0,
+        max_flat_workgroup_size=32,
+    )
+
+
 def emit_rdna2_vec_fma_hsaco(arch: str = "gfx1032", block_size: int = 256) -> bytes:
     """Emit a standalone pure-Python `.hsaco` containing `chrono_isa_vec_fma_f32`."""
     return build_rdna2_hsaco([build_rdna2_vec_fma_spec(block_size=block_size)], arch=arch)
@@ -1107,11 +1498,26 @@ def emit_rdna2_axpby_relu_hsaco(arch: str = "gfx1032", block_size: int = 256) ->
 
 
 def emit_rdna2_suite_hsaco(arch: str = "gfx1032", block_size: int = 256) -> bytes:
-    """Emit a combined pure-Python `.hsaco` containing both RDNA2 ISA kernels."""
+    """Emit a combined pure-Python `.hsaco` containing vec_fma & axpby_relu kernels."""
     return build_rdna2_hsaco(
         [
             build_rdna2_vec_fma_spec(block_size=block_size),
             build_rdna2_axpby_relu_spec(block_size=block_size),
+        ],
+        arch=arch,
+    )
+
+
+def emit_rdna2_ml_suite_hsaco(arch: str = "gfx1032", block_size: int = 256) -> bytes:
+    """Emit a 6-kernel pure-Python zero-compiler RDNA2 ML `.hsaco` (0 B spills, 0 B LDS)."""
+    return build_rdna2_hsaco(
+        [
+            build_rdna2_vec_fma_spec(block_size=block_size),
+            build_rdna2_axpby_relu_spec(block_size=block_size),
+            build_rdna2_silu_spec(block_size=block_size),
+            build_rdna2_fwht64_spec(),
+            build_rdna2_unperm_bitpack_spec(),
+            build_rdna2_rmsnorm32_spec(),
         ],
         arch=arch,
     )

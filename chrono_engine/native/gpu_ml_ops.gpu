@@ -858,3 +858,66 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_sparse_delta_update_f32(
         GPU_SYNCTHREADS();
     }
 }
+
+// ----------------------------------------------------------------------------
+// 13. Exact O(B*D*T) Linear-Time Parallel Associative Scan (Replaces O(T^2) Causal Mixing!)
+//     Computes exact gated linear recurrence: h[t] = a[t] * h[t-1] + b[t], h[-1] = 0.
+//     layout == 0: [B, D, T] — 1 Wave32 per (b, d), 5-stage register Hillis-Steele prefix scan
+//                  via GPU_SHFL_UP32 across contiguous 32-step chunks (0 B LDS, 0 B spills!).
+//     layout == 1: [B, T, D] — 1 thread per (b, d), 100% coalesced along D across T steps.
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_f32(
+    const float* GPU_RESTRICT a_in,
+    const float* GPU_RESTRICT b_in,
+    float*       GPU_RESTRICT out_h,
+    uint32_t B_batch,
+    uint32_t D,
+    uint32_t T,
+    uint32_t layout)
+{
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    if (layout == 0u) {
+        // [B, D, T]: 8 sub-warps of 32 lanes per 256-thread block
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane32 = tid & 31u;
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 8ull + static_cast<uint64_t>(tid >> 5);
+        if (ch >= total_ch) return;
+
+        const uint64_t base = ch * static_cast<uint64_t>(T);
+        float h_carry = 0.0f;
+        for (uint32_t t0 = 0u; t0 < T; t0 += 32u) {
+            const uint32_t t = t0 + lane32;
+            const bool valid = (t < T);
+            float av = valid ? a_in[base + t] : 1.0f;
+            float bv = valid ? b_in[base + t] : 0.0f;
+
+            // 5-stage associative monoid prefix scan: (a2, b2) o (a1, b1) = (a2*a1, a2*b1 + b2)
+            #pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const float ap = GPU_SHFL_UP32(av, off);
+                const float bp = GPU_SHFL_UP32(bv, off);
+                if (lane32 >= off) {
+                    bv = GPU_FMAF(av, bp, bv);
+                    av = av * ap;
+                }
+            }
+            const float ht = GPU_FMAF(av, h_carry, bv);
+            if (valid) out_h[base + t] = ht;
+            h_carry = GPU_SHFL_IDX32(ht, 31u);
+        }
+    } else {
+        // [B, T, D]: 1 thread per (b, d), 100% coalesced across D
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+        if (ch >= total_ch) return;
+        const uint64_t b_idx = ch / static_cast<uint64_t>(D);
+        const uint64_t d_idx = ch - b_idx * static_cast<uint64_t>(D);
+        const uint64_t stride = static_cast<uint64_t>(D);
+        uint64_t off = b_idx * static_cast<uint64_t>(T) * stride + d_idx;
+        float h = 0.0f;
+        for (uint32_t t = 0u; t < T; ++t) {
+            h = GPU_FMAF(a_in[off], h, b_in[off]);
+            out_h[off] = h;
+            off += stride;
+        }
+    }
+}

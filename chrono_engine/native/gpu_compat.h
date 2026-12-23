@@ -11,6 +11,15 @@
 
 #if !defined(__HIPCC_RTC__) && !defined(__CUDACC_RTC__)
     #include <stdint.h>
+#else
+    typedef signed char        int8_t;
+    typedef unsigned char      uint8_t;
+    typedef short              int16_t;
+    typedef unsigned short     uint16_t;
+    typedef int                int32_t;
+    typedef unsigned int       uint32_t;
+    typedef long long          int64_t;
+    typedef unsigned long long uint64_t;
 #endif
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIPCC_RTC__)
@@ -78,12 +87,14 @@
         #define GPU_LDS_BARRIER()        __syncthreads()
     #endif
     #define GPU_ATOMIC_ADD(ptr, val)     atomicAdd((ptr), (val))
+    #define GPU_ATOMIC_EXCH(ptr, val)    atomicExch((ptr), (val))
     #define GPU_RESTRICT                 __restrict__
     #define GPU_CTZ64(x)                 (__ffsll(static_cast<unsigned long long>(x)) - 1)
     #define GPU_CLZ64(x)                 (__clzll(static_cast<unsigned long long>(x)))
     #define GPU_CTZ32(x)                 (__ffs(static_cast<int>(x)) - 1)
     #define GPU_POPC32(x)                (__popc(static_cast<unsigned int>(x)))
     #define GPU_SHFL_IDX32(v, src)       __shfl((v), (src), 32)
+    #define GPU_SHFL_UP32(v, delta)      __shfl_up((v), (delta), 32)
     #define GPU_WAVE_BALLOT_U32(pred)    static_cast<uint32_t>(__ballot((pred)) & 0xFFFFFFFFull)
     #define GPU_WAVE_ANY(pred)           (__any((pred)) != 0)
     #define GPU_READFIRSTLANE(x)         __builtin_amdgcn_readfirstlane(x)
@@ -149,12 +160,14 @@
     #define GPU_SYNCTHREADS()            __syncthreads()
     #define GPU_LDS_BARRIER()            __syncthreads()
     #define GPU_ATOMIC_ADD(ptr, val)     atomicAdd((ptr), (val))
+    #define GPU_ATOMIC_EXCH(ptr, val)    atomicExch((ptr), (val))
     #define GPU_RESTRICT                 __restrict__
     #define GPU_CTZ64(x)                 (__ffsll(static_cast<long long>(x)) - 1)
     #define GPU_CLZ64(x)                 (__clzll(static_cast<long long>(x)))
     #define GPU_CTZ32(x)                 (__ffs(static_cast<int>(x)) - 1)
     #define GPU_POPC32(x)                (__popc(static_cast<unsigned int>(x)))
     #define GPU_SHFL_IDX32(v, src)       __shfl_sync(0xFFFFFFFFu, (v), (src), 32)
+    #define GPU_SHFL_UP32(v, delta)      __shfl_up_sync(0xFFFFFFFFu, (v), (delta), 32)
     #define GPU_WAVE_BALLOT_U32(pred)    __ballot_sync(0xFFFFFFFFu, (pred))
     #define GPU_WAVE_ANY(pred)           (__any_sync(0xFFFFFFFFu, (pred)) != 0)
     // Datacenter A100/H100/B100-B300 have 1/2-rate FP64; workstation/consumer Blackwell sm_120,
