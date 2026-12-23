@@ -5,7 +5,7 @@
   \:::::/      Bare-Metal Multi-Vendor GPU Compute Core
    \:::/       Zero-Copy · Single-Pass · Pure-ISA · ChronoVM
     ):(
-   / . \       CUDA (sm_75..sm_120) · ROCm · Metal 3/4 · Vulkan 1.4
+   / . \       CUDA (sm_75..sm_120) · ROCm · Metal 3/4 · Pure-ISA
   / .:. \      Zero Hard PyTorch Dependency · MITNC-1.0
  /:::::::\
 |_________|

@@ -341,7 +341,7 @@ class PinnedRingPrefetcher:
 
     Streams 100+ GB frozen model weights / sharded datasets from pageable or memmapped
     host RAM onto GPU at full PCIe bandwidth with `0 s` upfront pinning stalls and zero
-    host-pin OOM risk (inspired by Paragon Wave-3 `_CpuMoeChunkPipeline`).
+    host-pin OOM risk across large sharded weight banks.
 
     When PyTorch CUDA/HIP is available, allocates 2 pinned host slots and launches
     non-blocking H2D copies on a dedicated `h2d_stream` synchronized via CUDA events;

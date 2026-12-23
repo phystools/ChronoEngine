@@ -1078,7 +1078,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_bwd_f32(
 
 // ----------------------------------------------------------------------------
 // 16. Single-Pass Fused Multi-Plane Binary Unpack + Register-Resident FWHT-64 -> BF16 RNE
-//     Eliminates intermediate [R, C] DRAM round-trip (-50% bandwidth on 552B MoE eval/polish!).
+//     Eliminates intermediate [R, C] DRAM round-trip (-50% DRAM bandwidth!).
 //     packed[P, R, C/32], alpha[R, P], row_bias[R] (nullable), out_bf16[R, C] (C % 64 == 0).
 //     Grid: (ceil((R * (C/64)) / 8), 1, 1), Block: (256, 1, 1); 0 B LDS, 0 B spills!
 // ----------------------------------------------------------------------------
