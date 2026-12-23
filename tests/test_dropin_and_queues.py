@@ -261,6 +261,8 @@ def test_cuda_driver_api_on_live_amd_gpu() -> None:
 
 def test_vulkan_compute_queue_probe_and_live_spirv_dispatch() -> None:
     report = probe_vulkan_compute()
+    if not sys.platform.startswith("win") and (not report.loader_loaded or not report.available):
+        pytest.skip(f"Headless/non-GPU environment without Vulkan compute ICD: {report.error}")
     assert report.loader_loaded, f"Vulkan loader failed: {report.error}"
     assert report.available, f"No Vulkan compute devices found: {report.error}"
     assert len(report.devices) >= 1
