@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -530,6 +531,7 @@ class HipBackend final : public GpuBackend {
     err_t (*p_event_sync)(void*) = nullptr;
     err_t (*p_event_elapsed)(float*, void*, void*) = nullptr;
     void* wddm_sync_ev_ = nullptr;
+    std::mutex wddm_sync_mu_;
     bool  wddm_nonstall_sync_ = false;
     uint32_t wddm_watchdog_ms_ = 10000u;
     err_t (*p_stream_wait_ev)(void*, void*, unsigned) = nullptr;
@@ -853,25 +855,41 @@ public:
     bool sync_stream(void* s) override {
 #ifdef _WIN32
         if (wddm_nonstall_sync_ && wddm_sync_ev_ && p_event_record && p_event_query) {
-            if (p_event_record(wddm_sync_ev_, s) == 0) {
-                const ULONGLONG t0 = GetTickCount64();
-                for (;;) {
-                    const err_t q = p_event_query(wddm_sync_ev_);
-                    if (q == 0) return true; // hipSuccess
-                    if (q != 600 /*hipErrorNotReady*/) {
-                        return p_stream_sync(s) == 0;
+            std::unique_lock<std::mutex> lk(wddm_sync_mu_, std::try_to_lock);
+            void* ev = nullptr;
+            bool owns_temp_ev = false;
+            if (lk.owns_lock()) {
+                ev = wddm_sync_ev_;
+            } else if (p_event_create && p_event_destroy && p_event_create(&ev) == 0 && ev != nullptr) {
+                owns_temp_ev = true;
+            }
+            if (ev != nullptr) {
+                struct TempEvGuard {
+                    err_t (*destroy_fn)(void*);
+                    void* handle;
+                    bool active;
+                    ~TempEvGuard() { if (active && destroy_fn && handle) destroy_fn(handle); }
+                } guard{p_event_destroy, ev, owns_temp_ev};
+                if (p_event_record(ev, s) == 0) {
+                    const ULONGLONG t0 = GetTickCount64();
+                    for (;;) {
+                        const err_t q = p_event_query(ev);
+                        if (q == 0) return true; // hipSuccess
+                        if (q != 600 /*hipErrorNotReady*/) {
+                            return p_stream_sync(s) == 0;
+                        }
+                        const ULONGLONG elapsed = GetTickCount64() - t0;
+                        if (elapsed > static_cast<ULONGLONG>(wddm_watchdog_ms_)) {
+                            std::fprintf(stderr,
+                                "[Chrono WDDM Guard] sync_stream watchdog exceeded %u ms; aborting wait to avoid TDR hang.\n",
+                                wddm_watchdog_ms_);
+                            return false;
+                        }
+                        // Avoid Windows 15.625 ms (64 Hz) Sleep() timer-quantum trap: spin-yield via SwitchToThread()
+                        // for up to 250 ms before falling back to Sleep(1) (+10% to +54% measured gain!).
+                        if (elapsed < 250ull) SwitchToThread();
+                        else                  Sleep(1);
                     }
-                    const ULONGLONG elapsed = GetTickCount64() - t0;
-                    if (elapsed > static_cast<ULONGLONG>(wddm_watchdog_ms_)) {
-                        std::fprintf(stderr,
-                            "[Chrono WDDM Guard] sync_stream watchdog exceeded %u ms; aborting wait to avoid TDR hang.\n",
-                            wddm_watchdog_ms_);
-                        return false;
-                    }
-                    // Avoid Windows 15.625 ms (64 Hz) Sleep() timer-quantum trap: spin-yield via SwitchToThread()
-                    // for up to 250 ms before falling back to Sleep(1) (+10% to +54% measured gain!).
-                    if (elapsed < 250ull) SwitchToThread();
-                    else                  Sleep(1);
                 }
             }
         }
@@ -1159,12 +1177,8 @@ class CudaBackend final : public GpuBackend {
     err_t (*p_event_create)(void**, unsigned) = nullptr;
     err_t (*p_event_destroy)(void*) = nullptr;
     err_t (*p_event_record)(void*, void*) = nullptr;
-    err_t (*p_event_query)(void*) = nullptr;
     err_t (*p_event_sync)(void*) = nullptr;
     err_t (*p_event_elapsed)(float*, void*, void*) = nullptr;
-    void* wddm_sync_ev_ = nullptr;
-    bool  wddm_nonstall_sync_ = false;
-    uint32_t wddm_watchdog_ms_ = 10000u;
     err_t (*p_stream_wait_ev)(void*, void*, unsigned) = nullptr;
     err_t (*p_begin_cap)(void*, int) = nullptr;
     err_t (*p_end_cap)(void*, void**) = nullptr;
