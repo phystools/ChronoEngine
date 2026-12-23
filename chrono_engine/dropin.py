@@ -666,6 +666,12 @@ class ChronoDropInShim:
     def shutdown(self) -> None:
         self.cdll.chrono_shim_shutdown()
 
+    def __enter__(self) -> "ChronoDropInShim":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
 
 def probe_vulkan_compute(lib_path: Path | str | None = None) -> VulkanProbeReport:
     """Probe sanctioned hardware Vulkan 1.x compute queues via `vulkan-1.dll` / `libvulkan.so.1`."""

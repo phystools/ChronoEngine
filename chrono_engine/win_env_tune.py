@@ -151,12 +151,12 @@ def _inspect_system32_gpu_dlls() -> dict[str, bool]:
     return {name: (sys32 / name).is_file() for name in dll_names}
 
 
-def inspect_windows_gpu_env() -> WindowsEnvInspection:
+def inspect_windows_gpu_env(device_id: int = 0) -> WindowsEnvInspection:
     """Strictly READ-ONLY inspection of Windows WDDM/HAGS/TDR, power scheme, and GPU runtimes."""
     gd = _read_hklm_graphics_drivers()
     pwr = _read_active_power_scheme()
     dlls = _inspect_system32_gpu_dlls()
-    dml = check_wddm_directml_safety(device_id=0)
+    dml = check_wddm_directml_safety(device_id=device_id)
     gpu_prefs_cnt = _read_user_gpu_preferences_count()
 
     warnings: list[str] = []
@@ -333,11 +333,12 @@ def generate_tuning_proposal(
 
 def build_full_dry_run_report(
     *,
+    device_id: int = 0,
     target_tdr_delay: int = 10,
     target_tdr_ddi_delay: int = 10,
     propose_hags: bool = False,
 ) -> dict[str, Any]:
-    insp = inspect_windows_gpu_env()
+    insp = inspect_windows_gpu_env(device_id=device_id)
     prop = generate_tuning_proposal(
         insp,
         target_tdr_delay=target_tdr_delay,

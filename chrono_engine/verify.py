@@ -151,10 +151,12 @@ def run_ml_selftest(
         ref_hcd_full_pass,
         ref_kron_fwht64,
         ref_linear_scan,
+        ref_linear_scan_bwd,
         ref_residual_layernorm,
         ref_residual_rmsnorm,
         ref_scale_orient_1pass,
         ref_unpack_bitplane_bf16,
+        ref_unpack_bitplane_fwht64_bf16,
         ref_unperm_bitpack,
     )
 
@@ -307,6 +309,59 @@ def run_ml_selftest(
             "max_abs_diff_cl": err_cl,
             "kernel_ms": ops.last_kernel_ms,
             "pass": err_cf < 1e-4 and err_cl < 1e-4,
+        }
+
+        # 14. True Gauss-Seidel Cross-Block HCD Full Pass (exact off-diagonal sparse trail!)
+        gpu_gs = ops.hcd_full_pass(
+            H16, alpha_hcd, B_in, G_row,
+            h_scale=h_scale, H_f32=H32, BH_out=BH_init, k_cap=256, shared_H=True, cross_block_update=True,
+        )
+        G_gs_ref, B_gs_ref, fc_gs_ref, _, _, bh_gs_ref = ref_hcd_full_pass(
+            H16, h_scale, alpha_hcd, B_in, G_row,
+            H_f32=H32, BH_out=BH_init, k_cap=256, shared_H=True, cross_block_update=True,
+        )
+        b_gs_diff = int(np.count_nonzero(gpu_gs["B_out"] != B_gs_ref))
+        fc_gs_diff = int(np.count_nonzero(gpu_gs["flip_cnt"] != fc_gs_ref))
+        g_gs_err = float(np.max(np.abs(gpu_gs["G_row"] - G_gs_ref)))
+        bh_gs_err = float(np.max(np.abs(gpu_gs["BH_out"] - bh_gs_ref)))
+        results["hcd128_gauss_seidel"] = {
+            "bit_diff": b_gs_diff,
+            "flip_cnt_diff": fc_gs_diff,
+            "G_max_abs_diff": g_gs_err,
+            "BH_max_abs_diff": bh_gs_err,
+            "kernel_ms": gpu_gs["kernel_ms"],
+            "pass": b_gs_diff == 0 and fc_gs_diff == 0 and g_gs_err < 1e-4 and bh_gs_err < 1e-4,
+        }
+
+        # 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward
+        dh_cf = rng.standard_normal((4, 32, 128)).astype(np.float32) * 0.25
+        da_g, db_g = ops.linear_scan_bwd(a_cf, hg_cf, dh_cf, channel_first=True)
+        da_r, db_r = ref_linear_scan_bwd(a_cf, hr_cf, dh_cf, channel_first=True)
+        err_bwd_cf = float(max(np.max(np.abs(da_g - da_r)), np.max(np.abs(db_g - db_r))))
+        dh_cl = np.ascontiguousarray(np.transpose(dh_cf, (0, 2, 1)))
+        da_gl, db_gl = ops.linear_scan_bwd(a_cl, hg_cl, dh_cl, channel_first=False)
+        da_rl, db_rl = ref_linear_scan_bwd(a_cl, hr_cl, dh_cl, channel_first=False)
+        err_bwd_cl = float(max(np.max(np.abs(da_gl - da_rl)), np.max(np.abs(db_gl - db_rl))))
+        results["linear_scan_bwd"] = {
+            "max_abs_diff_cf": err_bwd_cf,
+            "max_abs_diff_cl": err_bwd_cl,
+            "kernel_ms": ops.last_kernel_ms,
+            "pass": err_bwd_cf < 1e-4 and err_bwd_cl < 1e-4,
+        }
+
+        # 16. Single-Pass Fused Bitplane Unpack + Register-Resident FWHT-64 -> BF16 RNE
+        uf_g = ops.unpack_bitplane_fwht64_bf16(pk, al, rb, normalize=True)
+        uf_r = ref_unpack_bitplane_fwht64_bf16(pk, al, rb, normalize=True)
+        # Convert uint16 BF16 back to float32 to check numerical parity (<= 1 ULP BF16 or exact!)
+        uf_g_f32 = (uf_g.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        uf_r_f32 = (uf_r.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        uf_err = float(np.max(np.abs(uf_g_f32 - uf_r_f32)))
+        uf_bit_diff = int(np.count_nonzero(uf_g != uf_r))
+        results["unpack_bitplane_fwht64_bf16"] = {
+            "bf16_bit_diff": uf_bit_diff,
+            "max_abs_diff": uf_err,
+            "kernel_ms": ops.last_kernel_ms,
+            "pass": uf_err < 2e-2,
         }
     finally:
         if owned:

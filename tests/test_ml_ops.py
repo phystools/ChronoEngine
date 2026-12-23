@@ -26,10 +26,12 @@ from chrono_engine.ml_ops import (
     ref_hcd_full_pass,
     ref_kron_fwht64,
     ref_linear_scan,
+    ref_linear_scan_bwd,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
     ref_unpack_bitplane_bf16,
+    ref_unpack_bitplane_fwht64_bf16,
     ref_unperm_bitpack,
 )
 from chrono_engine.pipeline import (
@@ -142,9 +144,14 @@ def test_safe_softplus_and_pipeline_primitives(tmp_path: Path) -> None:
     assert len(seen) == 5
     assert sorted(uploaded) == [(i, i * 10 + 1) for i in range(5)]
 
-    # DualGpuPipeline async stream + WDDM DirectML safety check
+    # DualGpuPipeline async stream + bidirectional WDDM DirectML<->ROCm safety check
     rep = check_wddm_directml_safety(device_id=0)
     assert isinstance(rep.safe_for_rocm_dgpu, bool)
+    assert isinstance(rep.rocm_hip_loaded, bool)
+    assert isinstance(rep.safe_for_directml_dgpu, bool)
+    rep1 = check_wddm_directml_safety(device_id=1)
+    assert rep1.safe_for_rocm_dgpu is True
+    assert rep1.safe_for_directml_dgpu is True
     with DualGpuPipeline(train_dev=0, aux_dev=1, queue_depth=2, enforce_wddm_guard=False) as dgp:
         aux_fut = dgp.submit_aux(lambda v: v * 2, 21)
         got = [b for _, b, _ in dgp.async_batch_stream(lambda s: np.full((4,), s, dtype=np.float32), num_steps=4)]
@@ -241,7 +248,11 @@ def test_gpu_ml_ops_selftest_all_12_kernels() -> None:
         assert results["unpack_bitplane_bf16"]["bf16_bit_diff"] == 0
         assert results["hcd128_and_sparse_delta"]["bit_diff"] == 0
         assert results["hcd128_and_sparse_delta"]["flip_cnt_diff"] == 0
+        assert results["hcd128_gauss_seidel"]["bit_diff"] == 0
+        assert results["hcd128_gauss_seidel"]["flip_cnt_diff"] == 0
         assert results["linear_scan"]["pass"] is True
+        assert results["linear_scan_bwd"]["pass"] is True
+        assert results["unpack_bitplane_fwht64_bf16"]["pass"] is True
         s0 = ops.get_stream()
         assert s0 != 0
         ops.set_stream(0)
@@ -251,7 +262,7 @@ def test_gpu_ml_ops_selftest_all_12_kernels() -> None:
 
 
 def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
-    """Exact O(B*D*T) Wave32 parallel associative scan parity across non-aligned T & both layouts."""
+    """Exact O(B*D*T) Wave32 parallel associative scan fwd & bwd parity + Torch gradcheck."""
     rng = np.random.default_rng(1234)
     # CPU reference sanity check: geometric series h[t] = a*h[t-1] + 1
     a0 = np.full((2, 4, 35), 0.5, dtype=np.float32)
@@ -259,6 +270,38 @@ def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
     h0 = ref_linear_scan(a0, b0, channel_first=True)
     expected_last = float(2.0 * (1.0 - 0.5**35))
     assert float(h0[0, 0, -1]) == pytest.approx(expected_last, rel=1e-6)
+
+    # PyTorch autograd verification of linear_scan_bwd analytical gradients
+    torch = pytest.importorskip("torch")
+    a_t = torch.empty((2, 8, 40), dtype=torch.float32).uniform_(0.4, 0.95).requires_grad_(True)
+    b_t = torch.randn((2, 8, 40), dtype=torch.float32, requires_grad=True)
+
+    def _torch_scan(at: torch.Tensor, bt: torch.Tensor) -> torch.Tensor:
+        hs = []
+        h = torch.zeros_like(at[:, :, 0])
+        for t in range(at.shape[2]):
+            h = at[:, :, t] * h + bt[:, :, t]
+            hs.append(h)
+        return torch.stack(hs, dim=2)
+
+    rep = verify_against_torch(
+        chrono_fn=lambda at, bt: ref_linear_scan(at.detach().numpy(), bt.detach().numpy(), channel_first=True),
+        torch_fn=_torch_scan,
+        inputs=[a_t, b_t],
+        check_backward=True,
+        chrono_bwd_fn=lambda g, at, bt: list(
+            ref_linear_scan_bwd(
+                at.detach().numpy(),
+                ref_linear_scan(at.detach().numpy(), bt.detach().numpy(), channel_first=True),
+                g.detach().numpy(),
+                channel_first=True,
+            )
+        ),
+        atol=1e-5,
+    )
+    assert rep.passed
+    assert rep.backward_cosines["input_0"] > 0.999999
+    assert rep.backward_cosines["input_1"] > 0.999999
 
     try:
         ops = ChronoMLOps(backend="auto", arena_mb=32.0)
@@ -269,14 +312,47 @@ def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
         for T in (17, 32, 64, 128, 300):
             a_cf = rng.uniform(0.4, 0.98, size=(4, 32, T)).astype(np.float32)
             b_cf = rng.standard_normal((4, 32, T)).astype(np.float32) * 0.2
+            dh_cf = rng.standard_normal((4, 32, T)).astype(np.float32) * 0.2
             hg_cf = ops.linear_scan(a_cf, b_cf, channel_first=True)
             hr_cf = ref_linear_scan(a_cf, b_cf, channel_first=True)
             assert float(np.max(np.abs(hg_cf - hr_cf))) < 1e-4, f"channel_first mismatch at T={T}"
 
+            da_g, db_g = ops.linear_scan_bwd(a_cf, hg_cf, dh_cf, channel_first=True)
+            da_r, db_r = ref_linear_scan_bwd(a_cf, hr_cf, dh_cf, channel_first=True)
+            assert float(np.max(np.abs(da_g - da_r))) < 1e-4, f"bwd da cf mismatch at T={T}"
+            assert float(np.max(np.abs(db_g - db_r))) < 1e-4, f"bwd db cf mismatch at T={T}"
+
             a_cl = np.ascontiguousarray(np.transpose(a_cf, (0, 2, 1)))
             b_cl = np.ascontiguousarray(np.transpose(b_cf, (0, 2, 1)))
+            dh_cl = np.ascontiguousarray(np.transpose(dh_cf, (0, 2, 1)))
             hg_cl = ops.linear_scan(a_cl, b_cl, channel_first=False)
             hr_cl = ref_linear_scan(a_cl, b_cl, channel_first=False)
             assert float(np.max(np.abs(hg_cl - hr_cl))) < 1e-4, f"channel_last mismatch at T={T}"
+
+            da_gl, db_gl = ops.linear_scan_bwd(a_cl, hg_cl, dh_cl, channel_first=False)
+            da_rl, db_rl = ref_linear_scan_bwd(a_cl, hr_cl, dh_cl, channel_first=False)
+            assert float(np.max(np.abs(da_gl - da_rl))) < 1e-4, f"bwd da cl mismatch at T={T}"
+            assert float(np.max(np.abs(db_gl - db_rl))) < 1e-4, f"bwd db cl mismatch at T={T}"
+
+        # True Gauss-Seidel cross-block HCD verification on 3-block C=384 coupled Hessian
+        E, R, C = 2, 32, 384
+        A = rng.standard_normal((C, C)).astype(np.float32) * 0.08
+        H32 = (A.T @ A + np.eye(C, dtype=np.float32) * 1.2).astype(np.float32)
+        H16 = H32.astype(np.float16)
+        h_sc = np.array([1.1, 0.9], dtype=np.float32)
+        al = rng.uniform(0.15, 0.45, size=(E, R)).astype(np.float32)
+        Bi = rng.integers(0, 2**32, size=(E, R, C // 32), dtype=np.uint32)
+        Gr = rng.standard_normal((E, R, C)).astype(np.float32) * 0.25
+        BH0 = np.zeros((E, R, C), dtype=np.float32)
+        gs_gpu = ops.hcd_full_pass(
+            H16, al, Bi, Gr, h_scale=h_sc, H_f32=H32, BH_out=BH0, k_cap=256, shared_H=True, cross_block_update=True
+        )
+        G_ref, B_ref, fc_ref, _, _, bh_ref = ref_hcd_full_pass(
+            H16, h_sc, al, Bi, Gr, H_f32=H32, BH_out=BH0, k_cap=256, shared_H=True, cross_block_update=True
+        )
+        assert int(np.count_nonzero(gs_gpu["B_out"] != B_ref)) == 0
+        assert int(np.count_nonzero(gs_gpu["flip_cnt"] != fc_ref)) == 0
+        assert float(np.max(np.abs(gs_gpu["G_row"] - G_ref))) < 1e-4
+        assert float(np.max(np.abs(gs_gpu["BH_out"] - bh_ref))) < 1e-4
     finally:
         ops.close()

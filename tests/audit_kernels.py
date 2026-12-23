@@ -55,13 +55,22 @@ def main() -> int:
     print(f"[AUDIT] Metal kernels     : {len(mtl_k)}")
     print(f"[AUDIT] Metal ABI specs   : {len(abi_k)}")
 
-    if len(gpu_k) < 13:
-        errors.append(f"Expected >= 13 pure compute kernels, found {len(gpu_k)}")
+    if len(gpu_k) < 17:
+        errors.append(f"Expected >= 17 pure compute kernels, found {len(gpu_k)}")
     if gpu_k != mtl_k:
         errors.append(f"GPU/Metal mismatch! missing={sorted(gpu_k - mtl_k)}, extra={sorted(mtl_k - gpu_k)}")
     missing_abi = sorted(mtl_k - abi_k)
     if missing_abi:
         errors.append(f"Metal kernels missing from metal_backend.mm: {missing_abi}")
+
+    # Mandatory explicit GPU_LAUNCH_BOUNDS check (prevents AMDGPU LLVM default-1024 128-VGPR false spills!)
+    unbounded: list[str] = []
+    for fname in ("gpu_ml_ops.gpu", "gpu_vm.gpu"):
+        txt = (NATIVE_DIR / fname).read_text(encoding="utf-8")
+        for m in re.finditer(r"GPU_GLOBAL\s+void\s+([A-Za-z0-9_]+)\s*\(", txt):
+            unbounded.append(f"{fname}:{m.group(1)}")
+    if unbounded:
+        errors.append(f"GPU kernels missing explicit GPU_LAUNCH_BOUNDS: {unbounded}")
 
     for p in sorted(METAL_DIR.glob("*.metal")) + sorted(METAL_DIR.glob("*.h")):
         txt = p.read_text(encoding="utf-8")

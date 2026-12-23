@@ -36,22 +36,26 @@ class WddmSafetyReport:
     directml_loaded: bool
     safe_for_rocm_dgpu: bool
     recommendation: str
+    rocm_hip_loaded: bool = False
+    safe_for_directml_dgpu: bool = True
 
 
 def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
-    """Detect whether DirectML is already loaded in this Windows process.
+    """Bidirectionally detect DirectML <-> ROCm-HIP WDDM hazards in this Windows process.
 
     Mixing DirectML (`DirectML.dll` / `onnxruntime_providers_dml.dll`) and AMD ROCm HIP
     (`amdhip64_6.dll`) on the same Windows AMD adapter (`device_id=0`) risks WDDM queue
     starvation (`amdkmdag.sys` TDR). Isolating onto `device_id=1` (iGPU) or a separate
-    subprocess eliminates the hazard completely.
+    subprocess eliminates the hazard in both directions.
     """
     if sys.platform != "win32":
         return WddmSafetyReport(
             platform=sys.platform,
             directml_loaded=False,
             safe_for_rocm_dgpu=True,
-            recommendation="Non-Windows platform; no WDDM DirectML conflict.",
+            recommendation="Non-Windows platform; no WDDM DirectML/ROCm conflict.",
+            rocm_hip_loaded=False,
+            safe_for_directml_dgpu=True,
         )
     k32 = ctypes.windll.kernel32
     k32.GetModuleHandleA.argtypes = [ctypes.c_char_p]
@@ -60,21 +64,34 @@ def check_wddm_directml_safety(device_id: int = 0) -> WddmSafetyReport:
         k32.GetModuleHandleA(b"DirectML.dll")
         or k32.GetModuleHandleA(b"onnxruntime_providers_dml.dll")
     )
-    if dml_loaded and int(device_id) == 0:
-        return WddmSafetyReport(
-            platform="win32",
-            directml_loaded=True,
-            safe_for_rocm_dgpu=False,
-            recommendation=(
-                "DirectML is loaded in this process. Do NOT initialize ROCm HIP on device_id=0 "
-                "simultaneously; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
-            ),
+    hip_loaded = bool(k32.GetModuleHandleA(b"amdhip64_6.dll"))
+    on_dgpu0 = int(device_id) == 0
+    safe_rocm = not (dml_loaded and on_dgpu0)
+    safe_dml = not (hip_loaded and on_dgpu0)
+    if not safe_rocm and not safe_dml:
+        rec = (
+            "Both DirectML and ROCm HIP (amdhip64_6.dll) are loaded in this process! "
+            "Do NOT submit both to device_id=0; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
         )
+    elif not safe_rocm:
+        rec = (
+            "DirectML is loaded in this process. Do NOT initialize ROCm HIP on device_id=0 "
+            "simultaneously; route auxiliary work to device_id=1 (iGPU) or isolate in a subprocess."
+        )
+    elif not safe_dml:
+        rec = (
+            "ROCm HIP (amdhip64_6.dll) is loaded in this process. Do NOT initialize DirectML on device_id=0 "
+            "simultaneously; route DirectML to device_id=1 (iGPU) or isolate in a subprocess."
+        )
+    else:
+        rec = "Safe to run ROCm HIP and DirectML."
     return WddmSafetyReport(
         platform="win32",
         directml_loaded=dml_loaded,
-        safe_for_rocm_dgpu=True,
-        recommendation="Safe to run ROCm HIP.",
+        safe_for_rocm_dgpu=safe_rocm,
+        recommendation=rec,
+        rocm_hip_loaded=hip_loaded,
+        safe_for_directml_dgpu=safe_dml,
     )
 
 

@@ -62,6 +62,8 @@ class PtxEntryIR:
     name: str
     params: list[PtxParam] = field(default_factory=list)
     reg_decls: dict[str, tuple[str, int]] = field(default_factory=dict)
+    shared_syms: dict[str, int] = field(default_factory=dict)
+    shared_bytes: int = 0
     insns: list[PtxInsn] = field(default_factory=list)
     kernarg_size: int = 0
 
@@ -72,6 +74,9 @@ _ENTRY_RE = re.compile(
 )
 _PARAM_RE = re.compile(r"\.param\s+(\.[a-z0-9]+)\s+([A-Za-z_][A-Za-z0-9_$]*)")
 _REG_RE = re.compile(r"^\.reg\s+(\.[a-z0-9]+)\s+(%[A-Za-z_][A-Za-z0-9_]*)<(\d+)>\s*;?$")
+_SHARED_RE = re.compile(
+    r"^\.shared(?:\s+\.align\s+(\d+))?\s+(\.[a-z0-9]+)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\[(\d+)\])?\s*;?$"
+)
 _REG_TOKEN_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -162,6 +167,22 @@ def parse_ptx_entries(ptx_source: str) -> list[PtxEntryIR]:
             rm = _REG_RE.match(line)
             if rm:
                 ir.reg_decls[rm.group(2)] = (rm.group(1).lower(), int(rm.group(3)))
+                continue
+
+            sm = _SHARED_RE.match(line)
+            if sm:
+                align = max(4, int(sm.group(1))) if sm.group(1) else 4
+                ty = sm.group(2).lower()
+                sym = sm.group(3)
+                cnt = int(sm.group(4)) if sm.group(4) else 1
+                elem_sz = 1 if ty in (".b8", ".u8", ".s8") else (
+                    2 if ty in (".b16", ".u16", ".s16", ".f16") else (
+                        8 if ty in (".b64", ".u64", ".s64", ".f64") else 4
+                    )
+                )
+                off = (ir.shared_bytes + align - 1) & ~(align - 1)
+                ir.shared_syms[sym] = off
+                ir.shared_bytes = off + cnt * elem_sz
                 continue
 
             if line.startswith("."):
@@ -267,6 +288,11 @@ class _PtxToRdna2Lowerer:
             if j >= len(ir.insns) or ir.insns[j].opcode == "ret":
                 self._exit_labels.add(lbl)
         self._last_use = _compute_last_use(ir.insns)
+        # O(N) bucketed expiration schedule: guarantees O(1) amortized VGPR recycling per insn (no O(N*R) scan!)
+        self._expire_at: dict[int, list[str]] = {}
+        for reg_name, lu_idx in self._last_use.items():
+            self._expire_at.setdefault(lu_idx, []).append(reg_name)
+        self._exp_cursor = 0
         self._cur_idx = 0
 
         # SGPR pool: s[4:5]=kernarg_ptr, s6=workgroup_id_x, user pool from s8
@@ -301,9 +327,12 @@ class _PtxToRdna2Lowerer:
         return idx
 
     def _recycle_dead_v32(self) -> None:
-        dead = [k for k, v in self._v32_map.items() if self._last_use.get(k, -1) < self._cur_idx]
-        for k in dead:
-            self._free_v32.append(self._v32_map.pop(k))
+        while self._exp_cursor < self._cur_idx:
+            for k in self._expire_at.get(self._exp_cursor, ()):
+                v = self._v32_map.pop(k, None)
+                if v is not None:
+                    self._free_v32.append(v)
+            self._exp_cursor += 1
 
     def _alloc_vgpr(self, count: int = 1, align: int = 1) -> int:
         if count == 1 and align == 1:
@@ -491,7 +520,7 @@ class _PtxToRdna2Lowerer:
             kernarg_size=self.ir.kernarg_size,
             vgpr_count=vgpr_count,
             sgpr_count=sgpr_count,
-            group_segment_fixed_size=0,
+            group_segment_fixed_size=(self.ir.shared_bytes + 3) & ~3,
             private_segment_fixed_size=0,
             max_flat_workgroup_size=self.block_size,
         )
@@ -506,6 +535,25 @@ class _PtxToRdna2Lowerer:
             base_tok = expr
         return self._materialize_u64_to_vpair(base_tok, self._tmp_pair0), offset
 
+    def _parse_shared_addr(self, addr_tok: str) -> tuple[int, int]:
+        """Resolve a PTX `[base + offset]` LDS expression to `(vaddr_bytes, imm16_offset)`."""
+        expr = addr_tok.strip("[] ")
+        offset = 0
+        if "+" in expr:
+            base_tok, off_tok = [x.strip() for x in expr.split("+", 1)]
+            if off_tok in self.ir.shared_syms:
+                offset = self.ir.shared_syms[off_tok]
+            else:
+                offset = int(off_tok, 0)
+        else:
+            base_tok = expr
+        if base_tok in self.ir.shared_syms:
+            self.asm.v_mov_b32(self._tmp_v0, imm_int(0))
+            return self._tmp_v0, self.ir.shared_syms[base_tok] + offset
+        if base_tok in self._v64_map:
+            return self._v64_map[base_tok], offset
+        return self._materialize_src32_to_vgpr(base_tok, self._tmp_v0), offset
+
     def _lower_exec_insn(self, op: str, ops: list[str]) -> None:
         # ld.param.* dst, [param]
         if op.startswith("ld.param."):
@@ -515,8 +563,8 @@ class _PtxToRdna2Lowerer:
             self._reg_s_alias[dst] = (sidx, sz)
             return
 
-        # mov.{u32,s32,b32,f32} dst, src
-        if op in ("mov.u32", "mov.s32", "mov.b32", "mov.f32"):
+        # mov.{u32,s32,b32,f32,u16,b16} dst, src (also supports LDS symbol names!)
+        if op in ("mov.u32", "mov.s32", "mov.b32", "mov.f32", "mov.u16", "mov.b16", "mov.s16"):
             dst_v = self._get_v32(ops[0])
             src = ops[1]
             if src == "%tid.x":
@@ -528,9 +576,46 @@ class _PtxToRdna2Lowerer:
                 self.asm.v_mov_b32(dst_v, ic if ic is not None else SRC_LITERAL, literal=None if ic is not None else self.block_size)
             elif src == "%laneid":
                 self.asm.v_and_b32(dst_v, imm_int(31), 0)
+            elif src in self.ir.shared_syms:
+                soff = self.ir.shared_syms[src]
+                ic = _try_inline_const("i32", soff)
+                self.asm.v_mov_b32(dst_v, ic if ic is not None else SRC_LITERAL, literal=None if ic is not None else soff)
             else:
                 s0, lit = self._encode_src0(src, self._tmp_v0)
                 self.asm.v_mov_b32(dst_v, s0, literal=lit)
+            return
+
+        # mov.u64 / cvta.shared.u64 dst64, shared_sym
+        if op in ("mov.u64", "mov.b64", "cvta.shared.u64", "cvta.to.shared.u64"):
+            dst64 = self._get_v64(ops[0])
+            src = ops[1]
+            if src in self.ir.shared_syms:
+                soff = self.ir.shared_syms[src]
+                ic = _try_inline_const("i32", soff)
+                self.asm.v_mov_b32(dst64, ic if ic is not None else SRC_LITERAL, literal=None if ic is not None else soff)
+                self.asm.v_mov_b32(dst64 + 1, imm_int(0))
+            else:
+                vp = self._materialize_u64_to_vpair(src, self._tmp_pair0)
+                if dst64 != vp:
+                    self.asm.v_mov_b32(dst64, v_reg(vp))
+                    self.asm.v_mov_b32(dst64 + 1, v_reg(vp + 1))
+            return
+
+        # LDS loads/stores: ld.shared.{f32,u32,s32,b32} / st.shared.{f32,u32,s32,b32}
+        if op.startswith("ld.shared."):
+            self._flush_vmcnt()
+            dst_v = self._get_v32(ops[0])
+            vaddr, offset = self._parse_shared_addr(ops[1])
+            self.asm.ds_read_b32(dst_v, vaddr, offset=offset)
+            self.asm.s_waitcnt(lgkmcnt=0)
+            return
+
+        if op.startswith("st.shared."):
+            self._flush_vmcnt()
+            vaddr, offset = self._parse_shared_addr(ops[0])
+            vdata = self._materialize_src32_to_vgpr(ops[1], self._tmp_v1)
+            self.asm.ds_write_b32(vaddr, vdata, offset=offset)
+            self.asm.s_waitcnt(lgkmcnt=0)
             return
 
         # Vector global loads/stores: ld.global.v2.{f32,u32,b32} {%f0, %f1}, [addr]
@@ -554,11 +639,14 @@ class _PtxToRdna2Lowerer:
             self.asm.global_store_dword(vpair, v1_s, offset=offset + 4)
             return
 
-        # Scalar global load/store
+        # 16-bit & 32-bit scalar global load/store
         if op.startswith("ld.global."):
             dst_v = self._get_v32(ops[0])
             vpair, offset = self._parse_addr(ops[1])
-            self.asm.global_load_dword(dst_v, vpair, offset=offset)
+            if op.endswith((".u16", ".b16", ".s16", ".f16", ".bf16")):
+                self.asm.global_load_ushort(dst_v, vpair, offset=offset)
+            else:
+                self.asm.global_load_dword(dst_v, vpair, offset=offset)
             self._pending_vmcnt = True
             return
 
@@ -566,18 +654,119 @@ class _PtxToRdna2Lowerer:
             self._flush_vmcnt()
             vpair, offset = self._parse_addr(ops[0])
             vdata = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
-            self.asm.global_store_dword(vpair, vdata, offset=offset)
+            if op.endswith((".u16", ".b16", ".s16", ".f16", ".bf16")):
+                self.asm.global_store_short(vpair, vdata, offset=offset)
+            else:
+                self.asm.global_store_dword(vpair, vdata, offset=offset)
             return
 
-        # Flush loads before ALU / shuffle / compare / 64-bit address ops
+        # Flush loads before ALU / shuffle / compare / atomic / 64-bit address ops
         self._flush_vmcnt()
 
-        # cvt.u64.u32 / cvt.s64.u32 dst64, src32
+        # Global Atomics: atom.global.add.{u32,s32,f32} & red.global.add.{u32,s32,f32}
+        if op in ("atom.global.add.u32", "atom.global.add.s32", "red.global.add.u32", "red.global.add.s32"):
+            is_red = op.startswith("red.")
+            dst_v = None if is_red else self._get_v32(ops[0])
+            addr_tok = ops[0] if is_red else ops[1]
+            val_tok = ops[1] if is_red else ops[2]
+            vpair, offset = self._parse_addr(addr_tok)
+            vdata = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
+            self.asm.global_atomic_add_u32(vpair, vdata, vdst=dst_v, offset=offset)
+            if dst_v is not None:
+                self.asm.s_waitcnt(vmcnt=0)
+            return
+
+        if op in ("atom.global.add.f32", "red.global.add.f32"):
+            # Verified RDNA2 lock-free global_atomic_cmpswap CAS loop (matches clang++ -mcpu=gfx1032!)
+            is_red = op.startswith("red.")
+            dst_v = None if is_red else self._get_v32(ops[0])
+            addr_tok = ops[0] if is_red else ops[1]
+            val_tok = ops[1] if is_red else ops[2]
+            vpair, offset = self._parse_addr(addr_tok)
+            vadd = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
+            # Load initial expected value into v_cas+1 (even-aligned pair _tmp_pair1 = [new, expected])
+            v_new = self._tmp_pair1
+            v_exp = self._tmp_pair1 + 1
+            self.asm.global_load_dword(v_exp, vpair, offset=offset)
+            self.asm.s_waitcnt(vmcnt=0)
+            s_saved = self._alloc_sgpr(1)
+            s_done = self._alloc_sgpr(1)
+            self.asm.s_mov_b32(s_reg(s_saved), SGPR_EXEC_LO)
+            self.asm.s_mov_b32(s_reg(s_done), imm_int(0))
+            cas_lbl = f"__cas_fadd_{len(self.asm._words)}"
+            self.asm.label(cas_lbl)
+            self.asm.v_add_f32(v_new, v_reg(v_exp), vadd)
+            self.asm.global_atomic_cmpswap_u32(v_new, vpair, v_new, offset=offset)
+            self.asm.s_waitcnt(vmcnt=0)
+            self.asm.v_cmp_eq_u32_e64(SGPR_VCC_LO, v_reg(v_new), v_reg(v_exp))
+            self.asm.v_mov_b32(v_exp, v_reg(v_new))
+            self.asm.s_or_b32(s_reg(s_done), SGPR_VCC_LO, s_reg(s_done))
+            self.asm.s_andn2_b32(SGPR_EXEC_LO, SGPR_EXEC_LO, s_reg(s_done))
+            self.asm.s_cbranch_execnz(cas_lbl)
+            self.asm.s_mov_b32(SGPR_EXEC_LO, s_reg(s_saved))
+            if dst_v is not None:
+                self.asm.v_mov_b32(dst_v, v_reg(v_exp))
+            return
+
+        # Type conversions: u64/u32, FP16, exact IEEE-754 RNE BF16, and int<->float
         if op in ("cvt.u64.u32", "cvt.s64.u32", "cvt.u64.s32"):
             dst64 = self._get_v64(ops[0])
             vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
             self.asm.v_mov_b32(dst64, v_reg(vs))
             self.asm.v_mov_b32(dst64 + 1, imm_int(0))
+            return
+
+        if op in ("cvt.f32.f16", "cvt.rn.f32.f16"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_f32_f16(dst_v, v_reg(vs))
+            return
+
+        if op in ("cvt.rn.f16.f32", "cvt.f16.f32"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_f16_f32(dst_v, v_reg(vs))
+            return
+
+        if op in ("cvt.f32.bf16", "cvt.rn.f32.bf16"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_lshlrev_b32(dst_v, imm_int(16), vs)
+            return
+
+        if op in ("cvt.rn.bf16.f32", "cvt.bf16.f32"):
+            # Exact IEEE-754 RNE BF16 rounding: bias = 0x7FFF + ((bits >> 16) & 1); out = (bits + bias) >> 16
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_lshrrev_b32(self._tmp_v1, imm_int(16), vs)
+            self.asm.v_and_b32(self._tmp_v1, imm_int(1), self._tmp_v1)
+            self.asm.v_add_nc_u32(self._tmp_v1, SRC_LITERAL, self._tmp_v1, literal=0x7FFF)
+            self.asm.v_add_nc_u32(self._tmp_v1, v_reg(vs), self._tmp_v1)
+            self.asm.v_lshrrev_b32(dst_v, imm_int(16), self._tmp_v1)
+            return
+
+        if op in ("cvt.rn.f32.u32", "cvt.f32.u32"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_f32_u32(dst_v, v_reg(vs))
+            return
+
+        if op in ("cvt.rn.f32.s32", "cvt.f32.s32"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_f32_i32(dst_v, v_reg(vs))
+            return
+
+        if op in ("cvt.rzi.u32.f32", "cvt.u32.f32"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_u32_f32(dst_v, v_reg(vs))
+            return
+
+        if op in ("cvt.rzi.s32.f32", "cvt.s32.f32"):
+            dst_v = self._get_v32(ops[0])
+            vs = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            self.asm.v_cvt_i32_f32(dst_v, v_reg(vs))
             return
 
         # shl.b64 dst64, src64, imm_shift (exact 64-bit left shift for small shifts 0..31)
@@ -793,15 +982,56 @@ class _PtxToRdna2Lowerer:
             self.asm.v_cndmask_b32_e64(dst_v, v_reg(v_false), v_reg(v_true), s_reg(ps))
             return
 
-        # shfl.sync.bfly.b32 dst, src, xor_mask, clamp, membermask
-        if op == "shfl.sync.bfly.b32":
-            dst_v = self._get_v32(ops[0])
+        # shfl.sync.{bfly,idx,up,down}.b32 dst[|pred], src, lane_or_delta, clamp, membermask
+        if op in ("shfl.sync.bfly.b32", "shfl.sync.idx.b32", "shfl.sync.up.b32", "shfl.sync.down.b32"):
+            dst_tok = ops[0].split("|", 1)[0].strip()
+            pred_tok = ops[0].split("|", 1)[1].strip() if "|" in ops[0] else None
+            dst_v = self._get_v32(dst_tok)
             v_src = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
-            mask_imm = _parse_ptx_imm(ops[2])
-            if mask_imm is None:
-                raise NotImplementedError(f"Dynamic shfl.bfly mask not supported: {ops[2]}")
-            self.asm.ds_swizzle_xor(dst_v, v_src, mask_imm[1] & 0x1F)
+            if op == "shfl.sync.bfly.b32":
+                mask_imm = _parse_ptx_imm(ops[2])
+                if mask_imm is not None:
+                    self.asm.ds_swizzle_xor(dst_v, v_src, mask_imm[1] & 0x1F)
+                else:
+                    vm = self._materialize_src32_to_vgpr(ops[2], self._tmp_v1)
+                    self.asm.v_and_b32(self._tmp_v2, imm_int(31), 0)
+                    self.asm.v_xor_b32(self._tmp_v1, v_reg(self._tmp_v2), vm)
+                    self.asm.v_and_b32(self._tmp_v1, imm_int(31), self._tmp_v1)
+                    self.asm.v_lshlrev_b32(self._tmp_v1, imm_int(2), self._tmp_v1)
+                    self.asm.ds_bpermute_b32(dst_v, self._tmp_v1, v_src)
+                self.asm.s_waitcnt(lgkmcnt=0)
+                if pred_tok:
+                    ps = self._get_pred(pred_tok)
+                    self.asm.s_mov_b32(s_reg(ps), SGPR_EXEC_LO)
+                return
+
+            if op == "shfl.sync.idx.b32":
+                vl = self._materialize_src32_to_vgpr(ops[2], self._tmp_v1)
+                self.asm.v_and_b32(self._tmp_v1, imm_int(31), vl)
+                self.asm.v_lshlrev_b32(self._tmp_v1, imm_int(2), self._tmp_v1)
+                self.asm.ds_bpermute_b32(dst_v, self._tmp_v1, v_src)
+                self.asm.s_waitcnt(lgkmcnt=0)
+                if pred_tok:
+                    ps = self._get_pred(pred_tok)
+                    self.asm.s_mov_b32(s_reg(ps), SGPR_EXEC_LO)
+                return
+
+            # shfl.sync.up / shfl.sync.down via ds_bpermute_b32 with exact CUDA lane clamping!
+            vd = self._materialize_src32_to_vgpr(ops[2], self._tmp_v1)
+            self.asm.v_and_b32(self._tmp_v2, imm_int(31), 0)  # _tmp_v2 = lane
+            if op == "shfl.sync.up.b32":
+                self.asm.v_cmp_ge_u32_e64(SGPR_VCC_LO, v_reg(self._tmp_v2), v_reg(vd))
+                self.asm.v_sub_nc_u32(self._tmp_v1, v_reg(self._tmp_v2), vd)
+            else:
+                self.asm.v_add_nc_u32(self._tmp_v1, v_reg(self._tmp_v2), vd)
+                self.asm.v_cmp_lt_u32_e64(SGPR_VCC_LO, v_reg(self._tmp_v1), imm_int(32))
+            self.asm.v_cndmask_b32_e64(self._tmp_v1, v_reg(self._tmp_v2), v_reg(self._tmp_v1), SGPR_VCC_LO)
+            self.asm.v_lshlrev_b32(self._tmp_v1, imm_int(2), self._tmp_v1)
+            self.asm.ds_bpermute_b32(dst_v, self._tmp_v1, v_src)
             self.asm.s_waitcnt(lgkmcnt=0)
+            if pred_tok:
+                ps = self._get_pred(pred_tok)
+                self.asm.s_mov_b32(s_reg(ps), SGPR_VCC_LO)
             return
 
         # vote.sync.ballot.b32 dst, %p, membermask

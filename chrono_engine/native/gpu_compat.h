@@ -95,6 +95,7 @@
     #define GPU_POPC32(x)                (__popc(static_cast<unsigned int>(x)))
     #define GPU_SHFL_IDX32(v, src)       __shfl((v), (src), 32)
     #define GPU_SHFL_UP32(v, delta)      __shfl_up((v), (delta), 32)
+    #define GPU_SHFL_DOWN32(v, delta)    __shfl_down((v), (delta), 32)
     #define GPU_WAVE_BALLOT_U32(pred)    static_cast<uint32_t>(__ballot((pred)) & 0xFFFFFFFFull)
     #define GPU_WAVE_ANY(pred)           (__any((pred)) != 0)
     #define GPU_READFIRSTLANE(x)         __builtin_amdgcn_readfirstlane(x)
@@ -168,6 +169,7 @@
     #define GPU_POPC32(x)                (__popc(static_cast<unsigned int>(x)))
     #define GPU_SHFL_IDX32(v, src)       __shfl_sync(0xFFFFFFFFu, (v), (src), 32)
     #define GPU_SHFL_UP32(v, delta)      __shfl_up_sync(0xFFFFFFFFu, (v), (delta), 32)
+    #define GPU_SHFL_DOWN32(v, delta)    __shfl_down_sync(0xFFFFFFFFu, (v), (delta), 32)
     #define GPU_WAVE_BALLOT_U32(pred)    __ballot_sync(0xFFFFFFFFu, (pred))
     #define GPU_WAVE_ANY(pred)           (__any_sync(0xFFFFFFFFu, (pred)) != 0)
     // Datacenter A100/H100/B100-B300 have 1/2-rate FP64; workstation/consumer Blackwell sm_120,

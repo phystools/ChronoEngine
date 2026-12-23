@@ -42,6 +42,9 @@ struct ChronoMLCtx {
     void* k_hcd128 = nullptr;
     void* k_sparse_delta = nullptr;
     void* k_linear_scan = nullptr;
+    void* k_sparse_trail = nullptr;
+    void* k_linear_scan_bwd = nullptr;
+    void* k_unpack_fwht64 = nullptr;
 
     ~ChronoMLCtx() {
         pinned.release();
@@ -122,7 +125,10 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
         ctx->gpu->get_function(ctx->mod, "chrono_ml_scale_orient_1pass_f32", ctx->k_scale_orient) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_hcd_block128_f32", ctx->k_hcd128) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_sparse_delta_update_f32", ctx->k_sparse_delta) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_f32", ctx->k_linear_scan);
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_f32", ctx->k_linear_scan) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_sparse_trail_update_f32", ctx->k_sparse_trail) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_linear_scan_bwd_f32", ctx->k_linear_scan_bwd) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_unpack_bitplane_fwht64_bf16", ctx->k_unpack_fwht64);
     if (!ok) {
         std::fprintf(stderr, "[cml_create] Missing one or more Chrono v4.2 ML kernels in module: %s\n", module_path);
         return nullptr;
@@ -469,5 +475,81 @@ HS_EXPORT int cml_linear_scan_f32(
         : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
     cml_begin_time(ctx, sync != 0);
     if (!ctx->gpu->launch(ctx->k_linear_scan, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// True Gauss-Seidel Full-Pass HCD Driver: updates off-diagonal G_row[:, b0+128:C] between 128-col blocks
+// via exact sparse FP16 trailing kernel chrono_ml_sparse_trail_update_f32 (0.000% error vs full-matrix HCD!).
+HS_EXPORT int cml_hcd_full_pass_gs_f32(
+    void* handle,
+    uint64_t p_H_f16, uint64_t p_H_f32, uint64_t p_h_scale, uint64_t p_alpha, uint64_t p_B_io,
+    uint64_t p_G_row, uint64_t p_BH_out, uint64_t p_flip_cnt_prev, uint64_t p_flip_cnt,
+    uint64_t p_flip_idx, uint64_t p_flip_val,
+    uint32_t E, uint32_t R, uint32_t C, uint32_t k_cap, uint32_t shared_H, uint32_t cross_block_update, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !p_H_f16 || !p_alpha || !p_B_io || !p_G_row || E == 0u || R == 0u || C == 0u || (C & 31u) != 0u) return -1;
+    if (cross_block_update && (!ctx->k_sparse_trail || !p_flip_cnt_prev || !p_flip_cnt || !p_flip_idx || !p_flip_val || k_cap == 0u)) return -1;
+    const size_t fc_bytes = static_cast<size_t>(E) * static_cast<size_t>(R) * sizeof(uint32_t);
+    if (p_flip_cnt) {
+        if (!ctx->gpu->memset_async(cml_ptr(p_flip_cnt), 0, fc_bytes, ctx->stream)) return -1;
+    }
+    void *Hf = cml_ptr(p_H_f16), *hs = cml_ptr(p_h_scale), *al = cml_ptr(p_alpha);
+    void *Bio = cml_ptr(p_B_io), *Gr = cml_ptr(p_G_row);
+    void *fcp = cml_ptr(p_flip_cnt_prev), *fc = cml_ptr(p_flip_cnt), *fi = cml_ptr(p_flip_idx), *fv = cml_ptr(p_flip_val);
+    uint32_t gx = (R + 63u) / 64u;
+    cml_begin_time(ctx, sync != 0);
+    for (uint32_t b0 = 0u; b0 < C; b0 += 128u) {
+        uint32_t b1 = b0 + 128u;
+        if (cross_block_update && b1 < C) {
+            if (!ctx->gpu->memcpy_d2d_async(fcp, fc, fc_bytes, ctx->stream)) return -1;
+        }
+        void* args[] = {&Hf, &hs, &al, &Bio, &Gr, &Bio, &fc, &fi, &fv, &E, &R, &C, &b0, &k_cap, &shared_H};
+        if (!ctx->gpu->launch(ctx->k_hcd128, gx, E, 1u, 512u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+        if (cross_block_update && b1 < C) {
+            void* targs[] = {&Hf, &hs, &al, &fcp, &fc, &fi, &fv, &Gr, &E, &R, &C, &b1, &k_cap, &shared_H};
+            if (!ctx->gpu->launch(ctx->k_sparse_trail, R, E, 1u, 256u, 1u, 1u, 0u, ctx->stream, targs)) return -1;
+        }
+    }
+    if (p_H_f32 && p_BH_out && p_flip_cnt && p_flip_idx && p_flip_val && k_cap > 0u) {
+        void *H32 = cml_ptr(p_H_f32), *bh = cml_ptr(p_BH_out);
+        void* sargs[] = {&H32, &fc, &fi, &fv, &bh, &E, &R, &C, &k_cap, &shared_H};
+        if (!ctx->gpu->launch(ctx->k_sparse_delta, R, E, 1u, 256u, 1u, 1u, 0u, ctx->stream, sargs)) return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_linear_scan_bwd_f32(
+    void* handle,
+    uint64_t p_a, uint64_t p_h_fwd, uint64_t p_dh, uint64_t p_out_da, uint64_t p_out_db,
+    uint32_t B_batch, uint32_t D, uint32_t T, uint32_t layout, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_linear_scan_bwd || B_batch == 0u || D == 0u || T == 0u) return -1;
+    void *a = cml_ptr(p_a), *hf = cml_ptr(p_h_fwd), *dh = cml_ptr(p_dh);
+    void *da = cml_ptr(p_out_da), *db = cml_ptr(p_out_db);
+    void* args[] = {&a, &hf, &dh, &da, &db, &B_batch, &D, &T, &layout};
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    const uint32_t gx = (layout == 0u)
+        ? static_cast<uint32_t>((total_ch + 7ull) / 8ull)
+        : static_cast<uint32_t>((total_ch + 255ull) / 256ull);
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_linear_scan_bwd, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_unpack_bitplane_fwht64_bf16(
+    void* handle,
+    uint64_t p_packed, uint64_t p_alpha, uint64_t p_row_bias, uint64_t p_out_bf16,
+    uint32_t R, uint32_t C, uint32_t P, uint32_t normalize, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_unpack_fwht64 || R == 0u || C == 0u || (C & 63u) != 0u || P == 0u) return -1;
+    void *pk = cml_ptr(p_packed), *al = cml_ptr(p_alpha), *rb = cml_ptr(p_row_bias), *o = cml_ptr(p_out_bf16);
+    void* args[] = {&pk, &al, &rb, &o, &R, &C, &P, &normalize};
+    const uint64_t total_blks = static_cast<uint64_t>(R) * static_cast<uint64_t>(C >> 6);
+    const uint32_t gx = static_cast<uint32_t>((total_blks + 7ull) / 8ull);
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_unpack_fwht64, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }

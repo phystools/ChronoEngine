@@ -116,8 +116,8 @@ def test_cuda_driver_api_on_live_amd_gpu() -> None:
     if not hsaco_path.is_file():
         pytest.skip(f"Compiled ROCm module not present: {hsaco_path}")
 
-    shim = ChronoDropInShim()
-    cdll = shim.cdll
+    with ChronoDropInShim() as shim:
+        cdll = shim.cdll
 
     # Execute strictly through standard NVIDIA CUDA Driver API C symbols!
     assert cdll.cuInit(c_uint(0)) == 0
@@ -332,8 +332,10 @@ def test_linux_baremetal_probe_and_header_hygiene() -> None:
 
 
 def test_win_env_tune_strict_readonly_dry_run() -> None:
-    # 1) Direct Python API: strictly read-only dry-run
-    insp = inspect_windows_gpu_env()
+    # 1) Direct Python API: strictly read-only dry-run (also supports device_id=1 iGPU!)
+    insp = inspect_windows_gpu_env(device_id=0)
+    insp1 = inspect_windows_gpu_env(device_id=1)
+    assert insp1.dry_run is True and insp1.read_only_verified is True
     assert insp.dry_run is True
     assert insp.read_only_verified is True
     assert set(insp.graphics_drivers.keys()) == {"HwSchMode", "TdrDelay", "TdrDdiDelay", "TdrLevel"}
@@ -387,8 +389,8 @@ def test_dropin_elf_loader_cuda_runtime_graphs_and_ptx_on_amd() -> None:
         ref_vec_fma_f32,
     )
 
-    shim = ChronoDropInShim()
-    cdll = shim.cdll
+    with ChronoDropInShim() as shim:
+        cdll = shim.cdll
 
     # 1. Pure-C++ zero-dependency ELF64 .hsaco KFD loader check (works on ALL OSes / CPU-only CI!)
     suite_hsaco = emit_rdna2_ml_suite_hsaco("gfx1032")

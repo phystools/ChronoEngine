@@ -61,10 +61,12 @@ from .ml_ops import (
     ref_hcd_full_pass,
     ref_kron_fwht64,
     ref_linear_scan,
+    ref_linear_scan_bwd,
     ref_residual_layernorm,
     ref_residual_rmsnorm,
     ref_scale_orient_1pass,
     ref_unpack_bitplane_bf16,
+    ref_unpack_bitplane_fwht64_bf16,
     ref_unperm_bitpack,
 )
 from .pipeline import (
@@ -87,7 +89,7 @@ from .vm import (
     run_vm_program_ref,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 
 __all__ = [
     "__version__",
@@ -136,10 +138,12 @@ __all__ = [
     "ref_hcd_full_pass",
     "ref_kron_fwht64",
     "ref_linear_scan",
+    "ref_linear_scan_bwd",
     "ref_residual_layernorm",
     "ref_residual_rmsnorm",
     "ref_scale_orient_1pass",
     "ref_unpack_bitplane_bf16",
+    "ref_unpack_bitplane_fwht64_bf16",
     "ref_unperm_bitpack",
     "resolve_cuda_ptx_fallback_arch",
     "resolve_gpu_module",

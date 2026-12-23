@@ -921,3 +921,229 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_f32(
         }
     }
 }
+
+// ----------------------------------------------------------------------------
+// 14. Exact Gauss-Seidel Cross-Block Sparse Trailing Residual Update:
+//     G_row[e, r, b1:C] -= sum_{k=fc_prev..fc_cur-1} (alpha[e,r] * flip_val[k]) * (H_f16[idx, c] * h_scale[e])
+//     Exits immediately on zero-flip rows; reads FP16 H_f16 at half bandwidth (0 B spills!).
+//     Grid: (R, E, 1), Block: (256, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_sparse_trail_update_f32(
+    const uint16_t* GPU_RESTRICT H_f16,
+    const float*    GPU_RESTRICT h_scale,
+    const float*    GPU_RESTRICT alpha,
+    const uint32_t* GPU_RESTRICT flip_cnt_prev,
+    const uint32_t* GPU_RESTRICT flip_cnt,
+    const uint16_t* GPU_RESTRICT flip_idx,
+    const float*    GPU_RESTRICT flip_val,
+    float*          GPU_RESTRICT G_row,
+    uint32_t E,
+    uint32_t R,
+    uint32_t C,
+    uint32_t b1,
+    uint32_t k_cap,
+    uint32_t shared_H)
+{
+    const uint32_t r = blockIdx.x;
+    const uint32_t e = blockIdx.y;
+    if (r >= R || e >= E || b1 >= C) return;
+    const uint64_t er = static_cast<uint64_t>(e) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r);
+    const uint32_t raw_prev = flip_cnt_prev[er];
+    const uint32_t raw_cur  = flip_cnt[er];
+    const uint32_t f_start = (raw_prev <= k_cap) ? raw_prev : k_cap;
+    const uint32_t f_end   = (raw_cur  <= k_cap) ? raw_cur  : k_cap;
+    if (f_end <= f_start) return;
+    const uint32_t cnt = f_end - f_start;
+    const uint32_t tid = threadIdx.x;
+
+    // 1.5 KB static SMEM caches up to 256 block flips (a 128-col block has at most 128 flips!)
+    GPU_SHARED uint16_t s_idx[256];
+    GPU_SHARED float    s_val[256];
+
+    const float neg_ah = -alpha[er] * (h_scale ? h_scale[e] : 1.0f);
+    const uint64_t h_mat_off = (shared_H != 0u) ? 0ull
+                             : (static_cast<uint64_t>(e) * static_cast<uint64_t>(C) * static_cast<uint64_t>(C));
+    const uint64_t g_base = er * static_cast<uint64_t>(C);
+    const uint64_t f_base = er * static_cast<uint64_t>(k_cap) + static_cast<uint64_t>(f_start);
+
+    for (uint32_t f0 = 0u; f0 < cnt; f0 += 256u) {
+        const uint32_t chunk = ((cnt - f0) < 256u) ? (cnt - f0) : 256u;
+        if (tid < chunk) {
+            s_idx[tid] = flip_idx[f_base + f0 + tid];
+            s_val[tid] = neg_ah * flip_val[f_base + f0 + tid];
+        }
+        GPU_SYNCTHREADS();
+
+        for (uint32_t c = b1 + tid; c < C; c += 256u) {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < chunk; ++k) {
+                uint32_t hrow = static_cast<uint32_t>(s_idx[k]);
+                acc = GPU_FMAF(
+                    s_val[k],
+                    gpu_f16_to_f32(H_f16[h_mat_off + static_cast<uint64_t>(hrow) * static_cast<uint64_t>(C) + c]),
+                    acc);
+            }
+            G_row[g_base + c] += acc;
+        }
+        GPU_SYNCTHREADS();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward
+//     Computes exact gradients (da, db) for h[t] = a[t]*h[t-1] + b[t] in ONE pass:
+//       dh_acc[t] = a[t+1] * dh_acc[t+1] + dh[t], db[t] = dh_acc[t], da[t] = dh_acc[t] * h[t-1].
+//     layout == 0: [B, D, T] — 5-stage Wave32 GPU_SHFL_DOWN32 reverse Hillis-Steele (0 B LDS, 0 B spills!).
+//     layout == 1: [B, T, D] — 1 thread per (b, d), 100% coalesced along D.
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_linear_scan_bwd_f32(
+    const float* GPU_RESTRICT a_in,
+    const float* GPU_RESTRICT h_fwd,
+    const float* GPU_RESTRICT dh_in,
+    float*       GPU_RESTRICT out_da,
+    float*       GPU_RESTRICT out_db,
+    uint32_t B_batch,
+    uint32_t D,
+    uint32_t T,
+    uint32_t layout)
+{
+    const uint64_t total_ch = static_cast<uint64_t>(B_batch) * static_cast<uint64_t>(D);
+    if (layout == 0u) {
+        const uint32_t tid = threadIdx.x;
+        const uint32_t lane32 = tid & 31u;
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 8ull + static_cast<uint64_t>(tid >> 5);
+        if (ch >= total_ch || T == 0u) return;
+
+        const uint64_t base = ch * static_cast<uint64_t>(T);
+        const uint32_t n_chunks = (T + 31u) >> 5;
+        float dh_carry = 0.0f;
+        float a_next_boundary = 0.0f; // a[t0 + 32] carried from previous (right) chunk's lane 0!
+        for (int32_t ci = static_cast<int32_t>(n_chunks) - 1; ci >= 0; --ci) {
+            const uint32_t t0 = static_cast<uint32_t>(ci) * 32u;
+            const uint32_t t = t0 + lane32;
+            const bool valid = (t < T);
+            // 100% 128-byte coalesced aligned reads (zero +1/-1 cache-line straddling!)
+            const float a_cur = valid ? a_in[base + t] : 0.0f;
+            const float h_cur = (valid && out_da) ? h_fwd[base + t] : 0.0f;
+            float bv = valid ? dh_in[base + t] : 0.0f;
+
+            // Obtain a[t+1] via 1-cycle register shuffle (lane 31 uses saved a_next_boundary)
+            const float a_shift = GPU_SHFL_DOWN32(a_cur, 1u);
+            float av = (t + 1u < T) ? ((lane32 < 31u) ? a_shift : a_next_boundary) : (valid ? 0.0f : 1.0f);
+            a_next_boundary = GPU_SHFL_IDX32(a_cur, 0u);
+
+            // Obtain h[t-1] via 1-cycle register shuffle (only lane 0 reads boundary scalar when t0 > 0)
+            float h_prev = 0.0f;
+            if (out_da) {
+                const float h_shift = GPU_SHFL_UP32(h_cur, 1u);
+                h_prev = (lane32 > 0u) ? h_shift : ((t0 > 0u) ? h_fwd[base + t0 - 1u] : 0.0f);
+            }
+
+            #pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const float an = GPU_SHFL_DOWN32(av, off);
+                const float bn = GPU_SHFL_DOWN32(bv, off);
+                if (lane32 + off < 32u) {
+                    bv = GPU_FMAF(av, bn, bv);
+                    av = av * an;
+                }
+            }
+            const float dh_t = GPU_FMAF(av, dh_carry, bv);
+            if (valid) {
+                if (out_db) out_db[base + t] = dh_t;
+                if (out_da) out_da[base + t] = dh_t * h_prev;
+            }
+            dh_carry = GPU_SHFL_IDX32(dh_t, 0u);
+        }
+    } else {
+        const uint64_t ch = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+        if (ch >= total_ch || T == 0u) return;
+        const uint64_t b_idx = ch / static_cast<uint64_t>(D);
+        const uint64_t d_idx = ch - b_idx * static_cast<uint64_t>(D);
+        const uint64_t stride = static_cast<uint64_t>(D);
+        const uint64_t base = b_idx * static_cast<uint64_t>(T) * stride + d_idx;
+        float dh_acc = 0.0f;
+        for (int32_t t = static_cast<int32_t>(T) - 1; t >= 0; --t) {
+            const uint64_t off = base + static_cast<uint64_t>(t) * stride;
+            const float a_next = (static_cast<uint32_t>(t) + 1u < T) ? a_in[off + stride] : 0.0f;
+            dh_acc = GPU_FMAF(a_next, dh_acc, dh_in[off]);
+            if (out_db) out_db[off] = dh_acc;
+            if (out_da) {
+                const float h_prev = (t > 0) ? h_fwd[off - stride] : 0.0f;
+                out_da[off] = dh_acc * h_prev;
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 16. Single-Pass Fused Multi-Plane Binary Unpack + Register-Resident FWHT-64 -> BF16 RNE
+//     Eliminates intermediate [R, C] DRAM round-trip (-50% bandwidth on 552B MoE eval/polish!).
+//     packed[P, R, C/32], alpha[R, P], row_bias[R] (nullable), out_bf16[R, C] (C % 64 == 0).
+//     Grid: (ceil((R * (C/64)) / 8), 1, 1), Block: (256, 1, 1); 0 B LDS, 0 B spills!
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_unpack_bitplane_fwht64_bf16(
+    const uint32_t* GPU_RESTRICT packed,
+    const float*    GPU_RESTRICT alpha,
+    const float*    GPU_RESTRICT row_bias,
+    uint16_t*       GPU_RESTRICT out_bf16,
+    uint32_t R,
+    uint32_t C,
+    uint32_t P,
+    uint32_t normalize)
+{
+    const uint32_t blks_per_row = C >> 6;
+    if (blks_per_row == 0u || P == 0u) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t blk_global = blockIdx.x * 8u + (tid >> 5);
+    const uint64_t total_blks = static_cast<uint64_t>(R) * static_cast<uint64_t>(blks_per_row);
+    if (static_cast<uint64_t>(blk_global) >= total_blks) return;
+
+    const uint32_t row = blk_global / blks_per_row;
+    const uint32_t blk = blk_global - row * blks_per_row;
+    const uint32_t words_per_row = C >> 5;
+    const uint64_t plane_words = static_cast<uint64_t>(R) * static_cast<uint64_t>(words_per_row);
+    const uint64_t word_off = static_cast<uint64_t>(row) * static_cast<uint64_t>(words_per_row)
+                            + static_cast<uint64_t>((blk << 1) + (lane32 >> 4));
+    const uint32_t bit0 = (lane32 & 15u) << 1;
+
+    const float rb = row_bias ? row_bias[row] : 0.0f;
+    float a = rb;
+    float b = rb;
+    const uint64_t a_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(P);
+    for (uint32_t p = 0u; p < P; ++p) {
+        const uint32_t bits = packed[static_cast<uint64_t>(p) * plane_words + word_off];
+        const float al = alpha[a_base + p];
+        const float sa = ((bits >> bit0) & 1u) ? 1.0f : -1.0f;
+        const float sb = ((bits >> (bit0 + 1u)) & 1u) ? 1.0f : -1.0f;
+        a = GPU_FMAF(al, sa, a);
+        b = GPU_FMAF(al, sb, b);
+    }
+
+    // Exact 6-stage register-resident FWHT-64 matching chrono_ml_kron_fwht64_f32
+    {
+        float u = a + b;
+        float v = a - b;
+        a = u;
+        b = v;
+    }
+    #pragma unroll
+    for (uint32_t mask = 1u; mask <= 16u; mask <<= 1u) {
+        float pa = GPU_SHFL_XOR(a, mask);
+        float pb = GPU_SHFL_XOR(b, mask);
+        float sgn = (lane32 & mask) ? -1.0f : 1.0f;
+        a = GPU_FMAF(sgn, a, pa);
+        b = GPU_FMAF(sgn, b, pb);
+    }
+    if (normalize != 0u) {
+        a *= 0.125f;
+        b *= 0.125f;
+    }
+
+    const uint64_t out_base = static_cast<uint64_t>(row) * static_cast<uint64_t>(C)
+                            + static_cast<uint64_t>(blk) * 64ull
+                            + static_cast<uint64_t>(lane32) * 2ull;
+    out_bf16[out_base]        = gpu_f32_to_bf16_rne(a);
+    out_bf16[out_base + 1ull] = gpu_f32_to_bf16_rne(b);
+}

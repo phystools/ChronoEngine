@@ -457,6 +457,14 @@ class Rdna2Assembler:
     def v_cvt_i32_f32(self, vdst: int, src0: int) -> None:
         self._vop1(8, vdst, src0)
 
+    def v_cvt_f16_f32(self, vdst: int, src0: int) -> None:
+        """Convert FP32 -> IEEE-754 FP16 in low 16 bits (`v_cvt_f16_f32_e32`)."""
+        self._vop1(0x0A, vdst, src0)
+
+    def v_cvt_f32_f16(self, vdst: int, src0: int) -> None:
+        """Convert IEEE-754 FP16 (low 16 bits) -> FP32 (`v_cvt_f32_f16_e32`)."""
+        self._vop1(0x0B, vdst, src0)
+
     def v_exp_f32(self, vdst: int, src0: int) -> None:
         """Base-2 exponential `2^src0` (`v_exp_f32_e32`)."""
         self._vop1(0x25, vdst, src0)
@@ -616,7 +624,25 @@ class Rdna2Assembler:
     def v_mbcnt_lo_u32_b32(self, vdst: int, src0: int, src1: int) -> None:
         self._vop3(0x365, vdst, src0, src1, 0, 0)
 
-    # --- DS Wave32 Register Shuffle (Zero LDS Required!) ---
+    # --- DS Wave32 Register Shuffle & LDS Memory Ops (Verified vs llvm-mc gfx1032) ---
+    def ds_read_b32(self, vdst: int, vaddr: int, offset: int = 0) -> None:
+        """Read 32-bit word from LDS (`ds_read_b32 vdst, vaddr offset:imm16`)."""
+        dw0 = 0xD8D80000 | (offset & 0xFFFF)
+        dw1 = ((vdst & 0xFF) << 24) | (vaddr & 0xFF)
+        self._emit64(dw0, dw1)
+
+    def ds_write_b32(self, vaddr: int, vdata: int, offset: int = 0) -> None:
+        """Write 32-bit word to LDS (`ds_write_b32 vaddr, vdata offset:imm16`)."""
+        dw0 = 0xD8340000 | (offset & 0xFFFF)
+        dw1 = ((vdata & 0xFF) << 8) | (vaddr & 0xFF)
+        self._emit64(dw0, dw1)
+
+    def ds_bpermute_b32(self, vdst: int, vaddr_bytes: int, vdata: int) -> None:
+        """Wave32 arbitrary cross-lane read (`vdst[i] = vdata[vaddr_bytes[i] >> 2]`, 0 B LDS)."""
+        dw0 = 0xDACC0000
+        dw1 = ((vdst & 0xFF) << 24) | ((vdata & 0xFF) << 8) | (vaddr_bytes & 0xFF)
+        self._emit64(dw0, dw1)
+
     def ds_swizzle_b32(self, vdst: int, vsrc: int, swizzle_offset: int) -> None:
         """RDNA2 Wave32 hardware lane swizzle (`0 B` LDS, verified against llvm-mc gfx1032)."""
         dw0 = 0xD8D40000 | (swizzle_offset & 0xFFFF)
@@ -630,13 +656,41 @@ class Rdna2Assembler:
         self.ds_swizzle_b32(vdst, vsrc, 0x001F | ((xor_mask & 0x1F) << 10))
 
     # --- FLAT / GLOBAL (64-bit) ---
-    def _global_mem(self, op: int, vaddr: int, vdst: int = 0, vdata: int = 0, offset: int = 0, saddr: int = SGPR_NULL) -> None:
-        dw0 = (0x37 << 26) | ((op & 0x7F) << 18) | (2 << 14) | (offset & 0xFFF)
+    def _global_mem(
+        self,
+        op: int,
+        vaddr: int,
+        vdst: int = 0,
+        vdata: int = 0,
+        offset: int = 0,
+        saddr: int = SGPR_NULL,
+        glc: int = 0,
+    ) -> None:
+        dw0 = (0x37 << 26) | ((op & 0x7F) << 18) | ((glc & 1) << 16) | (2 << 14) | (offset & 0xFFF)
         dw1 = ((vdst & 0xFF) << 24) | ((saddr & 0x7F) << 16) | ((vdata & 0xFF) << 8) | (vaddr & 0xFF)
         self._emit64(dw0, dw1)
 
+    def global_load_ushort(self, vdst: int, vaddr_pair: int, offset: int = 0) -> None:
+        self._global_mem(10, vaddr_pair, vdst=vdst, offset=offset)
+
     def global_load_dword(self, vdst: int, vaddr_pair: int, offset: int = 0) -> None:
         self._global_mem(12, vaddr_pair, vdst=vdst, offset=offset)
+
+    def global_store_short(self, vaddr_pair: int, vdata: int, offset: int = 0) -> None:
+        self._global_mem(26, vaddr_pair, vdata=vdata, offset=offset)
+
+    def global_atomic_add_u32(
+        self, vaddr_pair: int, vdata: int, vdst: int | None = None, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit global atomic add (`global_atomic_add`, returns old value if `vdst` set)."""
+        glc = 1 if vdst is not None else 0
+        self._global_mem(50, vaddr_pair, vdst=(vdst or 0), vdata=vdata, offset=offset, glc=glc)
+
+    def global_atomic_cmpswap_u32(
+        self, vdst: int, vaddr_pair: int, vpair_new_exp: int, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit CAS (`v[pair]=new_val, v[pair+1]=expected`; returns actual old in `vdst`)."""
+        self._global_mem(49, vaddr_pair, vdst=vdst, vdata=vpair_new_exp, offset=offset, glc=1)
 
     def global_load_dwordx2(self, vdst_pair: int, vaddr_pair: int, offset: int = 0) -> None:
         self._global_mem(13, vaddr_pair, vdst=vdst_pair, offset=offset)

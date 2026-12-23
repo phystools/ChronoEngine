@@ -800,3 +800,209 @@ kernel void chrono_ml_linear_scan_f32(
         }
     }
 }
+
+// 14. Exact Gauss-Seidel Cross-Block Sparse Trailing Residual Update (Zero Double)
+kernel void chrono_ml_sparse_trail_update_f32(
+    const device ushort* H_f16         [[buffer(0)]],
+    const device float*  h_scale       [[buffer(1)]],
+    const device float*  alpha         [[buffer(2)]],
+    const device uint*   flip_cnt_prev [[buffer(3)]],
+    const device uint*   flip_cnt      [[buffer(4)]],
+    const device ushort* flip_idx      [[buffer(5)]],
+    const device float*  flip_val      [[buffer(6)]],
+    device float*        G_row         [[buffer(7)]],
+    constant uint&       E             [[buffer(8)]],
+    constant uint&       R             [[buffer(9)]],
+    constant uint&       C             [[buffer(10)]],
+    constant uint&       b1            [[buffer(11)]],
+    constant uint&       k_cap         [[buffer(12)]],
+    constant uint&       shared_H      [[buffer(13)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    const uint r = tg_pos.x;
+    const uint e = tg_pos.y;
+    if (r >= R || e >= E || b1 >= C) return;
+    const ulong er = static_cast<ulong>(e) * static_cast<ulong>(R) + static_cast<ulong>(r);
+    const uint raw_prev = flip_cnt_prev[er];
+    const uint raw_cur  = flip_cnt[er];
+    const uint f_start = (raw_prev <= k_cap) ? raw_prev : k_cap;
+    const uint f_end   = (raw_cur  <= k_cap) ? raw_cur  : k_cap;
+    if (f_end <= f_start) return;
+    const uint cnt = f_end - f_start;
+
+    threadgroup ushort s_idx[256];
+    threadgroup float  s_val[256];
+
+    const float neg_ah = -alpha[er] * (h_scale ? h_scale[e] : 1.0f);
+    const ulong h_mat_off = (shared_H != 0u) ? 0ul
+                          : (static_cast<ulong>(e) * static_cast<ulong>(C) * static_cast<ulong>(C));
+    const ulong g_base = er * static_cast<ulong>(C);
+    const ulong f_base = er * static_cast<ulong>(k_cap) + static_cast<ulong>(f_start);
+
+    for (uint f0 = 0u; f0 < cnt; f0 += 256u) {
+        const uint chunk = ((cnt - f0) < 256u) ? (cnt - f0) : 256u;
+        if (tid < chunk) {
+            s_idx[tid] = flip_idx[f_base + f0 + tid];
+            s_val[tid] = neg_ah * flip_val[f_base + f0 + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint c = b1 + tid; c < C; c += 256u) {
+            float acc = 0.0f;
+            for (uint k = 0u; k < chunk; ++k) {
+                uint hrow = static_cast<uint>(s_idx[k]);
+                acc = fma(
+                    s_val[k],
+                    hs_f16_to_f32(H_f16[h_mat_off + static_cast<ulong>(hrow) * static_cast<ulong>(C) + c]),
+                    acc);
+            }
+            G_row[g_base + c] += acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward (Zero LDS, Zero Double)
+kernel void chrono_ml_linear_scan_bwd_f32(
+    const device float* a_in    [[buffer(0)]],
+    const device float* h_fwd   [[buffer(1)]],
+    const device float* dh_in   [[buffer(2)]],
+    device float*       out_da  [[buffer(3)]],
+    device float*       out_db  [[buffer(4)]],
+    constant uint&      B_batch [[buffer(5)]],
+    constant uint&      D       [[buffer(6)]],
+    constant uint&      T       [[buffer(7)]],
+    constant uint&      layout  [[buffer(8)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    const ulong total_ch = static_cast<ulong>(B_batch) * static_cast<ulong>(D);
+    if (layout == 0u) {
+        const uint lane32 = tid & 31u;
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 8ul + static_cast<ulong>(tid >> 5);
+        if (ch >= total_ch || T == 0u) return;
+
+        const ulong base = ch * static_cast<ulong>(T);
+        const uint n_chunks = (T + 31u) >> 5;
+        float dh_carry = 0.0f;
+        float a_next_boundary = 0.0f;
+        for (int ci = static_cast<int>(n_chunks) - 1; ci >= 0; --ci) {
+            const uint t0 = static_cast<uint>(ci) * 32u;
+            const uint t = t0 + lane32;
+            const bool valid = (t < T);
+            const float a_cur = valid ? a_in[base + t] : 0.0f;
+            const float h_cur = (valid && out_da) ? h_fwd[base + t] : 0.0f;
+            float bv = valid ? dh_in[base + t] : 0.0f;
+
+            const float a_shift = simd_shuffle_down(a_cur, 1);
+            float av = (t + 1u < T) ? ((lane32 < 31u) ? a_shift : a_next_boundary) : (valid ? 0.0f : 1.0f);
+            a_next_boundary = simd_broadcast(a_cur, 0);
+
+            float h_prev = 0.0f;
+            if (out_da) {
+                const float h_shift = simd_shuffle_up(h_cur, 1);
+                h_prev = (lane32 > 0u) ? h_shift : ((t0 > 0u) ? h_fwd[base + t0 - 1u] : 0.0f);
+            }
+
+            for (uint off = 1u; off < 32u; off <<= 1u) {
+                const float an = simd_shuffle_down(av, off);
+                const float bn = simd_shuffle_down(bv, off);
+                if (lane32 + off < 32u) {
+                    bv = fma(av, bn, bv);
+                    av = av * an;
+                }
+            }
+            const float dh_t = fma(av, dh_carry, bv);
+            if (valid) {
+                if (out_db) out_db[base + t] = dh_t;
+                if (out_da) out_da[base + t] = dh_t * h_prev;
+            }
+            dh_carry = simd_broadcast(dh_t, 0);
+        }
+    } else {
+        const ulong ch = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+        if (ch >= total_ch || T == 0u) return;
+        const ulong b_idx = ch / static_cast<ulong>(D);
+        const ulong d_idx = ch - b_idx * static_cast<ulong>(D);
+        const ulong stride = static_cast<ulong>(D);
+        const ulong base = b_idx * static_cast<ulong>(T) * stride + d_idx;
+        float dh_acc = 0.0f;
+        for (int t = static_cast<int>(T) - 1; t >= 0; --t) {
+            const ulong off = base + static_cast<ulong>(t) * stride;
+            const float a_next = (static_cast<uint>(t) + 1u < T) ? a_in[off + stride] : 0.0f;
+            dh_acc = fma(a_next, dh_acc, dh_in[off]);
+            if (out_db) out_db[off] = dh_acc;
+            if (out_da) {
+                const float h_prev = (t > 0) ? h_fwd[off - stride] : 0.0f;
+                out_da[off] = dh_acc * h_prev;
+            }
+        }
+    }
+}
+
+// 16. Single-Pass Fused Binary Unpack + Register-Resident FWHT-64 -> BF16 RNE (Zero LDS, Zero Double)
+kernel void chrono_ml_unpack_bitplane_fwht64_bf16(
+    const device uint*  packed    [[buffer(0)]],
+    const device float* alpha     [[buffer(1)]],
+    const device float* row_bias  [[buffer(2)]],
+    device ushort*      out_bf16  [[buffer(3)]],
+    constant uint&      R         [[buffer(4)]],
+    constant uint&      C         [[buffer(5)]],
+    constant uint&      P         [[buffer(6)]],
+    constant uint&      normalize [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    const uint blks_per_row = C >> 6;
+    if (blks_per_row == 0u || P == 0u) return;
+    const uint lane32 = tid & 31u;
+    const uint blk_global = tg_pos.x * 8u + (tid >> 5);
+    const ulong total_blks = static_cast<ulong>(R) * static_cast<ulong>(blks_per_row);
+    if (static_cast<ulong>(blk_global) >= total_blks) return;
+
+    const uint row = blk_global / blks_per_row;
+    const uint blk = blk_global - row * blks_per_row;
+    const uint words_per_row = C >> 5;
+    const ulong plane_words = static_cast<ulong>(R) * static_cast<ulong>(words_per_row);
+    const ulong word_off = static_cast<ulong>(row) * static_cast<ulong>(words_per_row)
+                         + static_cast<ulong>((blk << 1) + (lane32 >> 4));
+    const uint bit0 = (lane32 & 15u) << 1;
+
+    const float rb = row_bias ? row_bias[row] : 0.0f;
+    float a = rb;
+    float b = rb;
+    const ulong a_base = static_cast<ulong>(row) * static_cast<ulong>(P);
+    for (uint p = 0u; p < P; ++p) {
+        const uint bits = packed[static_cast<ulong>(p) * plane_words + word_off];
+        const float al = alpha[a_base + p];
+        const float sa = ((bits >> bit0) & 1u) ? 1.0f : -1.0f;
+        const float sb = ((bits >> (bit0 + 1u)) & 1u) ? 1.0f : -1.0f;
+        a = fma(al, sa, a);
+        b = fma(al, sb, b);
+    }
+
+    {
+        float u = a + b;
+        float v = a - b;
+        a = u;
+        b = v;
+    }
+    for (uint mask = 1u; mask <= 16u; mask <<= 1u) {
+        float pa = simd_shuffle_xor(a, mask);
+        float pb = simd_shuffle_xor(b, mask);
+        float sgn = (lane32 & mask) ? -1.0f : 1.0f;
+        a = fma(sgn, a, pa);
+        b = fma(sgn, b, pb);
+    }
+    if (normalize != 0u) {
+        a *= 0.125f;
+        b *= 0.125f;
+    }
+
+    const ulong out_base = static_cast<ulong>(row) * static_cast<ulong>(C)
+                         + static_cast<ulong>(blk) * 64ul
+                         + static_cast<ulong>(lane32) * 2ul;
+    out_bf16[out_base]       = hs_f32_to_bf16_rne(a);
+    out_bf16[out_base + 1ul] = hs_f32_to_bf16_rne(b);
+}

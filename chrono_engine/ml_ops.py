@@ -271,8 +271,9 @@ def ref_hcd_full_pass(
     BH_out: np.ndarray | None = None,
     k_cap: int = 256,
     shared_H: bool = True,
+    cross_block_update: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    """Exact CPU reference for `cml_hcd_full_pass_f32` (tile-amortized HCD + sparse delta)."""
+    """Exact CPU reference for `cml_hcd_full_pass[_gs]_f32` (tile-amortized HCD + sparse delta)."""
     E, R, C = G_row.shape
     H16_f32 = np.asarray(H_f16, dtype=np.float16).astype(np.float32)
     G = np.asarray(G_row, dtype=np.float32).copy()
@@ -287,6 +288,7 @@ def ref_hcd_full_pass(
         He = (H16_f32 if shared_H else H16_f32[e]) * hs[e]
         for b0 in range(0, C, 128):
             b1 = min(C, b0 + 128)
+            fc_prev = flip_cnt[e].copy()
             for j in range(b0, b1):
                 hjj = He[j, j]
                 w_idx = j >> 5
@@ -307,6 +309,15 @@ def ref_hcd_full_pass(
                             flip_idx[e, r, c] = np.uint16(j)
                             flip_val[e, r, c] = np.float32(dsgn)
                             flip_cnt[e, r] = np.uint32(c + 1)
+            if cross_block_update and b1 < C:
+                for r in range(R):
+                    f0 = int(min(fc_prev[r], k_cap))
+                    f1 = int(min(flip_cnt[e, r], k_cap))
+                    if f1 > f0:
+                        neg_a = -float(al[e, r])
+                        for k in range(f0, f1):
+                            hrow = int(flip_idx[e, r, k])
+                            G[e, r, b1:C] += (neg_a * float(flip_val[e, r, k])) * He[hrow, b1:C]
 
     bh_res = None
     if H_f32 is not None and BH_out is not None:
@@ -463,6 +474,22 @@ class ChronoMLOps:
             c_uint32, c_uint32, c_uint32, c_uint32, c_int,
         ]
         L.cml_linear_scan_f32.restype = c_int
+        L.cml_hcd_full_pass_gs_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_hcd_full_pass_gs_f32.restype = c_int
+        L.cml_linear_scan_bwd_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_linear_scan_bwd_f32.restype = c_int
+        L.cml_unpack_bitplane_fwht64_bf16.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_unpack_bitplane_fwht64_bf16.restype = c_int
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -952,9 +979,10 @@ class ChronoMLOps:
         BH_out: Any = None,
         k_cap: int = 256,
         shared_H: bool = True,
+        cross_block_update: bool = False,
         sync: bool = True,
     ) -> dict[str, Any]:
-        """Run a full 128-col-tiled HCD pass in C++ (+ optional exact sparse-delta `BH_out` update).
+        """Run a full 128-col-tiled HCD pass in C++ (+ optional exact Gauss-Seidel cross-block & sparse-delta `BH_out` updates).
 
         Accepts either zero-copy PyTorch CUDA/ROCm GPU tensors (zero H2D/D2H bounce!) or NumPy arrays.
         """
@@ -973,22 +1001,40 @@ class ChronoMLOps:
             fc = torch.empty((E, R), device=dev, dtype=torch.int32)
             fi = torch.empty((E, R, int(k_cap)), device=dev, dtype=torch.int16)
             fv = torch.empty((E, R, int(k_cap)), device=dev, dtype=torch.float32)
-            rc = self.lib.cml_hcd_full_pass_f32(
-                self.handle,
-                int(H16c.data_ptr()),
-                int(H32c.data_ptr()) if H32c is not None else 0,
-                int(hsc.data_ptr()) if hsc is not None else 0,
-                int(alc.data_ptr()),
-                int(Bic.data_ptr()),
-                int(Grc.data_ptr()),
-                int(BHc.data_ptr()) if BHc is not None else 0,
-                int(fc.data_ptr()),
-                int(fi.data_ptr()),
-                int(fv.data_ptr()),
-                E, R, C, int(k_cap), int(bool(shared_H)), int(bool(sync)),
-            )
+            if cross_block_update:
+                fc_prev = torch.empty((E, R), device=dev, dtype=torch.int32)
+                rc = self.lib.cml_hcd_full_pass_gs_f32(
+                    self.handle,
+                    int(H16c.data_ptr()),
+                    int(H32c.data_ptr()) if H32c is not None else 0,
+                    int(hsc.data_ptr()) if hsc is not None else 0,
+                    int(alc.data_ptr()),
+                    int(Bic.data_ptr()),
+                    int(Grc.data_ptr()),
+                    int(BHc.data_ptr()) if BHc is not None else 0,
+                    int(fc_prev.data_ptr()),
+                    int(fc.data_ptr()),
+                    int(fi.data_ptr()),
+                    int(fv.data_ptr()),
+                    E, R, C, int(k_cap), int(bool(shared_H)), 1, int(bool(sync)),
+                )
+            else:
+                rc = self.lib.cml_hcd_full_pass_f32(
+                    self.handle,
+                    int(H16c.data_ptr()),
+                    int(H32c.data_ptr()) if H32c is not None else 0,
+                    int(hsc.data_ptr()) if hsc is not None else 0,
+                    int(alc.data_ptr()),
+                    int(Bic.data_ptr()),
+                    int(Grc.data_ptr()),
+                    int(BHc.data_ptr()) if BHc is not None else 0,
+                    int(fc.data_ptr()),
+                    int(fi.data_ptr()),
+                    int(fv.data_ptr()),
+                    E, R, C, int(k_cap), int(bool(shared_H)), int(bool(sync)),
+                )
             if rc != 0:
-                raise RuntimeError("cml_hcd_full_pass_f32 failed")
+                raise RuntimeError("cml_hcd_full_pass[_gs]_f32 failed")
             return {
                 "G_row": Grc,
                 "B_out": Bic,
@@ -1011,7 +1057,7 @@ class ChronoMLOps:
             H16.nbytes + al.nbytes + Bi.nbytes + Gr.nbytes
             + (H32.nbytes if H32 is not None else 0)
             + (BH.nbytes if BH is not None else 0)
-            + E * R * (4 + k_cap * 6) + E * 16 + 16384
+            + E * R * (8 + k_cap * 6) + E * 16 + 16384
         )
         self._ensure_arena(need)
         self.reset_arena()
@@ -1028,18 +1074,27 @@ class ChronoMLOps:
         if BH is not None:
             sBH = self.alloc_slice(BH.shape, np.float32)
             self.upload_pinned(BH, sBH, slot=0, sync=False)
+        s_fc_prev = self.alloc_slice((E, R), np.uint32) if cross_block_update else None
         s_fc = self.alloc_slice((E, R), np.uint32)
         s_fi = self.alloc_slice((E, R, k_cap), np.uint16)
         s_fv = self.alloc_slice((E, R, k_cap), np.float32)
 
-        rc = self.lib.cml_hcd_full_pass_f32(
-            self.handle,
-            pH16, pH32, phs, pal, sBio.ptr, sG.ptr, sBH.ptr if sBH else 0,
-            s_fc.ptr, s_fi.ptr, s_fv.ptr,
-            E, R, C, int(k_cap), int(bool(shared_H)), 1,
-        )
+        if cross_block_update:
+            rc = self.lib.cml_hcd_full_pass_gs_f32(
+                self.handle,
+                pH16, pH32, phs, pal, sBio.ptr, sG.ptr, sBH.ptr if sBH else 0,
+                s_fc_prev.ptr, s_fc.ptr, s_fi.ptr, s_fv.ptr,
+                E, R, C, int(k_cap), int(bool(shared_H)), 1, 1,
+            )
+        else:
+            rc = self.lib.cml_hcd_full_pass_f32(
+                self.handle,
+                pH16, pH32, phs, pal, sBio.ptr, sG.ptr, sBH.ptr if sBH else 0,
+                s_fc.ptr, s_fi.ptr, s_fv.ptr,
+                E, R, C, int(k_cap), int(bool(shared_H)), 1,
+            )
         if rc != 0:
-            raise RuntimeError("cml_hcd_full_pass_f32 failed")
+            raise RuntimeError("cml_hcd_full_pass[_gs]_f32 failed")
         return {
             "G_row": self.download_pinned(sG, slot=0),
             "B_out": self.download_pinned(sBio, slot=1),
@@ -1101,6 +1156,107 @@ class ChronoMLOps:
             raise RuntimeError("cml_linear_scan_f32 failed")
         return self.download_pinned(so, slot=0)
 
+    # --- 15. Exact O(B*D*T) Reverse-Time Parallel Associative Linear Scan Backward ---
+
+    def linear_scan_bwd(
+        self,
+        a: Any,
+        h_fwd: Any,
+        dh: Any,
+        *,
+        channel_first: bool = True,
+        sync: bool = True,
+    ) -> tuple[Any, Any]:
+        """Exact reverse-time parallel associative scan backward returning `(da, db)`."""
+        layout = 0 if channel_first else 1
+        if _is_torch_gpu_tensor(a) and _is_torch_gpu_tensor(h_fwd) and _is_torch_gpu_tensor(dh):
+            import torch
+            ac = a.contiguous()
+            hc = h_fwd.contiguous()
+            dhc = dh.contiguous()
+            if channel_first:
+                B_b, D_b, T_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            else:
+                B_b, T_b, D_b = int(ac.shape[0]), int(ac.shape[1]), int(ac.shape[2])
+            da = torch.empty_like(ac)
+            db = torch.empty_like(ac)
+            rc = self.lib.cml_linear_scan_bwd_f32(
+                self.handle, int(ac.data_ptr()), int(hc.data_ptr()), int(dhc.data_ptr()),
+                int(da.data_ptr()), int(db.data_ptr()), B_b, D_b, T_b, layout, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_linear_scan_bwd_f32 failed")
+            return da, db
+
+        aa = _as_contig_np(a, np.float32)
+        hh = _as_contig_np(h_fwd, np.float32)
+        ddh = _as_contig_np(dh, np.float32)
+        if aa.ndim != 3 or hh.shape != aa.shape or ddh.shape != aa.shape:
+            raise ValueError(f"Expected matching 3D arrays for linear_scan_bwd, got {aa.shape}, {hh.shape}, {ddh.shape}")
+        if channel_first:
+            B_b, D_b, T_b = aa.shape
+        else:
+            B_b, T_b, D_b = aa.shape
+        self._ensure_arena(aa.nbytes * 5 + 4096)
+        self.reset_arena()
+        pa, _ = self._stage_np(aa, np.float32, slot=0)
+        ph, _ = self._stage_np(hh, np.float32, slot=1)
+        pdh, _ = self._stage_np(ddh, np.float32, slot=0)
+        sda = self.alloc_slice(aa.shape, np.float32)
+        sdb = self.alloc_slice(aa.shape, np.float32)
+        if self.lib.cml_linear_scan_bwd_f32(self.handle, pa, ph, pdh, sda.ptr, sdb.ptr, B_b, D_b, T_b, layout, 1) != 0:
+            raise RuntimeError("cml_linear_scan_bwd_f32 failed")
+        return self.download_pinned(sda, slot=0), self.download_pinned(sdb, slot=1)
+
+    # --- 16. Single-Pass Fused Binary Bitplane Unpack + FWHT-64 -> BF16 RNE ---
+
+    def unpack_bitplane_fwht64_bf16(
+        self,
+        packed: Any,
+        alpha: Any,
+        row_bias: Any = None,
+        *,
+        normalize: bool = True,
+        sync: bool = True,
+    ) -> Any:
+        """Fused multi-plane binary unpack + register-resident FWHT-64 -> BF16 RNE (zero intermediate DRAM)."""
+        if _is_torch_gpu_tensor(packed):
+            import torch
+            pk = packed.contiguous()
+            al = alpha.contiguous()
+            rb = row_bias.contiguous() if row_bias is not None else None
+            P, R, W = int(pk.shape[0]), int(pk.shape[1]), int(pk.shape[2])
+            C = W * 32
+            if C % 64 != 0:
+                raise ValueError(f"C={C} must be a multiple of 64 for unpack_bitplane_fwht64_bf16")
+            out = torch.empty((R, C), device=pk.device, dtype=torch.bfloat16)
+            rc = self.lib.cml_unpack_bitplane_fwht64_bf16(
+                self.handle, int(pk.data_ptr()), int(al.data_ptr()),
+                int(rb.data_ptr()) if rb is not None else 0, int(out.data_ptr()),
+                R, C, P, int(bool(normalize)), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_unpack_bitplane_fwht64_bf16 failed")
+            return out
+
+        pk = _as_contig_np(packed, np.uint32)
+        al = _as_contig_np(alpha, np.float32)
+        P, R, W = pk.shape
+        C = W * 32
+        if C % 64 != 0:
+            raise ValueError(f"C={C} must be a multiple of 64 for unpack_bitplane_fwht64_bf16")
+        self._ensure_arena(pk.nbytes + al.nbytes + R * C * 2 + R * 8 + 4096)
+        self.reset_arena()
+        ppk, _ = self._stage_np(pk, np.uint32, slot=0)
+        pal, _ = self._stage_np(al, np.float32, slot=1)
+        prb, _ = self._stage_np(row_bias, np.float32, slot=0)
+        so = self.alloc_slice((R, C), np.uint16)
+        if self.lib.cml_unpack_bitplane_fwht64_bf16(
+            self.handle, ppk, pal, prb, so.ptr, R, C, P, int(bool(normalize)), 1
+        ) != 0:
+            raise RuntimeError("cml_unpack_bitplane_fwht64_bf16 failed")
+        return self.download_pinned(so, slot=0)
+
 
 def ref_linear_scan(a: np.ndarray, b: np.ndarray, *, channel_first: bool = True) -> np.ndarray:
     """Exact sequential reference for `h[t] = a[t] * h[t-1] + b[t]` (`O(B*D*T)`)."""
@@ -1118,3 +1274,61 @@ def ref_linear_scan(a: np.ndarray, b: np.ndarray, *, channel_first: bool = True)
             h = aa[:, t, :] * h + bb[:, t, :]
             out[:, t, :] = h
     return out
+
+
+def ref_linear_scan_bwd(
+    a: np.ndarray,
+    h_fwd: np.ndarray,
+    dh: np.ndarray,
+    *,
+    channel_first: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact reverse-time analytical gradient reference `(da, db)` for `linear_scan`."""
+    aa = np.asarray(a, dtype=np.float32)
+    hh = np.asarray(h_fwd, dtype=np.float32)
+    ddh = np.asarray(dh, dtype=np.float32)
+    da = np.empty_like(aa, dtype=np.float32)
+    db = np.empty_like(aa, dtype=np.float32)
+    if channel_first:
+        T = aa.shape[2]
+        dh_acc = np.zeros(aa.shape[:2], dtype=np.float32)
+        for t in range(T - 1, -1, -1):
+            a_next = aa[:, :, t + 1] if (t + 1 < T) else np.float32(0.0)
+            dh_acc = a_next * dh_acc + ddh[:, :, t]
+            db[:, :, t] = dh_acc
+            h_prev = hh[:, :, t - 1] if t > 0 else np.float32(0.0)
+            da[:, :, t] = dh_acc * h_prev
+    else:
+        T = aa.shape[1]
+        dh_acc = np.zeros((aa.shape[0], aa.shape[2]), dtype=np.float32)
+        for t in range(T - 1, -1, -1):
+            a_next = aa[:, t + 1, :] if (t + 1 < T) else np.float32(0.0)
+            dh_acc = a_next * dh_acc + ddh[:, t, :]
+            db[:, t, :] = dh_acc
+            h_prev = hh[:, t - 1, :] if t > 0 else np.float32(0.0)
+            da[:, t, :] = dh_acc * h_prev
+    return da, db
+
+
+def ref_unpack_bitplane_fwht64_bf16(
+    packed: np.ndarray,
+    alpha: np.ndarray,
+    row_bias: np.ndarray | None = None,
+    *,
+    normalize: bool = True,
+) -> np.ndarray:
+    """Exact CPU reference for fused multi-plane binary unpack + FWHT-64 -> BF16 RNE (`uint16`)."""
+    pk = np.asarray(packed, dtype=np.uint32)
+    al = np.asarray(alpha, dtype=np.float32)
+    P, R, W = pk.shape
+    C = W * 32
+    acc = np.zeros((R, C), dtype=np.float32)
+    if row_bias is not None:
+        acc += np.asarray(row_bias, dtype=np.float32)[:, None]
+    shifts = np.arange(32, dtype=np.uint32)[None, None, :]
+    for p in range(P):
+        bits = ((pk[p, :, :, None] >> shifts) & np.uint32(1)).reshape(R, C)
+        sgn = np.where(bits != 0, np.float32(1.0), np.float32(-1.0))
+        acc += al[:, p : p + 1] * sgn
+    rot = ref_kron_fwht64(acc, normalize=normalize)
+    return _f32_to_bf16_u16_ref(rot)

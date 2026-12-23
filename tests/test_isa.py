@@ -596,3 +596,239 @@ def test_ptx_to_rdna2_clean_room_compiler_zero_spill_and_live_rx6800s(tmp_path: 
         got_pk = runner.download(dpk, (R, C // 32), np.uint32)
         from chrono_engine.ml_ops import ref_unperm_bitpack
         assert int(np.count_nonzero(got_pk != ref_unperm_bitpack(xp, inv_perm))) == 0
+
+
+def test_ptx_to_rdna2_lds_shfl_bf16_fp16_and_atomics_live_rx6800s(tmp_path: Path) -> None:
+    """Verify PTX->RDNA2 LDS (.shared + bar.sync), shfl.up/idx (ds_bpermute), BF16/FP16 cvt, and atomics LIVE."""
+    # 1. LDS (.shared + ld/st.shared + bar.sync): reverse 32 floats inside shared memory!
+    ptx_lds = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_lds_reverse32(
+        .param .u64 p_in,
+        .param .u64 p_out
+    ) {
+        .shared .align 4 .f32 sbuf[32];
+        .reg .u32 %r<8>;
+        .reg .u64 %rd<8>;
+        .reg .f32 %f<4>;
+        ld.param.u64 %rd0, [p_in];
+        ld.param.u64 %rd1, [p_out];
+        mov.u32 %r0, %tid.x;
+        shl.b32 %r1, %r0, 2;
+        cvt.u64.u32 %rd2, %r1;
+        add.u64 %rd3, %rd0, %rd2;
+        ld.global.f32 %f0, [%rd3];
+        st.shared.f32 [sbuf + %r1], %f0;
+        bar.sync 0;
+        mov.u32 %r2, 31;
+        sub.u32 %r3, %r2, %r0;
+        shl.b32 %r4, %r3, 2;
+        ld.shared.f32 %f1, [sbuf + %r4];
+        add.u64 %rd4, %rd1, %rd2;
+        st.global.f32 [%rd4], %f1;
+        ret;
+    }
+    """
+    # 2. Wave32 shfl.sync.up.b32 inclusive prefix sum + shfl.sync.idx.b32 lane-31 broadcast!
+    ptx_shfl = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_prefix_sum32(
+        .param .u64 p_in,
+        .param .u64 p_out,
+        .param .u64 p_tot
+    ) {
+        .reg .pred %p<4>;
+        .reg .u32 %r<8>;
+        .reg .u64 %rd<8>;
+        .reg .f32 %f<8>;
+        ld.param.u64 %rd0, [p_in];
+        ld.param.u64 %rd1, [p_out];
+        ld.param.u64 %rd2, [p_tot];
+        mov.u32 %r0, %tid.x;
+        shl.b32 %r1, %r0, 2;
+        cvt.u64.u32 %rd3, %r1;
+        add.u64 %rd4, %rd0, %rd3;
+        ld.global.f32 %f0, [%rd4];
+        shfl.sync.up.b32 %f1|%p0, %f0, 1, 0, 0xffffffff;
+        add.f32 %f2, %f0, %f1;
+        selp.f32 %f0, %f2, %f0, %p0;
+        shfl.sync.up.b32 %f1|%p0, %f0, 2, 0, 0xffffffff;
+        add.f32 %f2, %f0, %f1;
+        selp.f32 %f0, %f2, %f0, %p0;
+        shfl.sync.up.b32 %f1|%p0, %f0, 4, 0, 0xffffffff;
+        add.f32 %f2, %f0, %f1;
+        selp.f32 %f0, %f2, %f0, %p0;
+        shfl.sync.up.b32 %f1|%p0, %f0, 8, 0, 0xffffffff;
+        add.f32 %f2, %f0, %f1;
+        selp.f32 %f0, %f2, %f0, %p0;
+        shfl.sync.up.b32 %f1|%p0, %f0, 16, 0, 0xffffffff;
+        add.f32 %f2, %f0, %f1;
+        selp.f32 %f0, %f2, %f0, %p0;
+        add.u64 %rd5, %rd1, %rd3;
+        st.global.f32 [%rd5], %f0;
+        shfl.sync.idx.b32 %f3, %f0, 31, 31, 0xffffffff;
+        add.u64 %rd6, %rd2, %rd3;
+        st.global.f32 [%rd6], %f3;
+        ret;
+    }
+    """
+    # 3. Exact IEEE-754 RNE BF16 + FP16 cvt + 16-bit global load/store!
+    ptx_cvt = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_bf16_fp16_roundtrip(
+        .param .u64 p_in,
+        .param .u64 p_bf16,
+        .param .u64 p_f16_rt,
+        .param .u32 p_n
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<8>;
+        .reg .u64 %rd<10>;
+        .reg .f32 %f<4>;
+        ld.param.u64 %rd0, [p_in];
+        ld.param.u64 %rd1, [p_bf16];
+        ld.param.u64 %rd2, [p_f16_rt];
+        ld.param.u32 %r0, [p_n];
+        mov.u32 %r1, %tid.x;
+        mov.u32 %r2, %ctaid.x;
+        mov.u32 %r3, %ntid.x;
+        mad.lo.u32 %r4, %r2, %r3, %r1;
+        setp.ge.u32 %p0, %r4, %r0;
+        @%p0 bra L_CVT_END;
+        mul.wide.u32 %rd3, %r4, 4;
+        mul.wide.u32 %rd4, %r4, 2;
+        add.u64 %rd5, %rd0, %rd3;
+        ld.global.f32 %f0, [%rd5];
+        cvt.rn.bf16.f32 %r5, %f0;
+        add.u64 %rd6, %rd1, %rd4;
+        st.global.u16 [%rd6], %r5;
+        cvt.rn.f16.f32 %r6, %f0;
+        cvt.f32.f16 %f1, %r6;
+        add.u64 %rd7, %rd2, %rd3;
+        st.global.f32 [%rd7], %f1;
+    L_CVT_END:
+        ret;
+    }
+    """
+    # 4. Contended global atomics: atom.global.add.u32 + atom.global.add.f32 (RDNA2 CAS loop!)
+    ptx_atom = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_contended_atomics(
+        .param .u64 p_in,
+        .param .u64 p_sum_u32,
+        .param .u64 p_sum_f32,
+        .param .u32 p_n
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<8>;
+        .reg .u64 %rd<8>;
+        .reg .f32 %f<4>;
+        ld.param.u64 %rd0, [p_in];
+        ld.param.u64 %rd1, [p_sum_u32];
+        ld.param.u64 %rd2, [p_sum_f32];
+        ld.param.u32 %r0, [p_n];
+        mov.u32 %r1, %tid.x;
+        mov.u32 %r2, %ctaid.x;
+        mov.u32 %r3, %ntid.x;
+        mad.lo.u32 %r4, %r2, %r3, %r1;
+        setp.ge.u32 %p0, %r4, %r0;
+        @%p0 bra L_ATOM_END;
+        mul.wide.u32 %rd3, %r4, 4;
+        add.u64 %rd4, %rd0, %rd3;
+        ld.global.f32 %f0, [%rd4];
+        atom.global.add.u32 %r5, [%rd1], 1;
+        atom.global.add.f32 %f1, [%rd2], %f0;
+    L_ATOM_END:
+        ret;
+    }
+    """
+    # Check _parse_shared_addr with [sbuf + %r1] -> wait, write standard `mov.u32 %r5, sbuf; add.u32` so it is standard PTX!
+    ptx_lds = ptx_lds.replace(
+        "st.shared.f32 [sbuf + %r1], %f0;",
+        "mov.u32 %r5, sbuf;\n        add.u32 %r5, %r5, %r1;\n        st.shared.f32 [%r5], %f0;",
+    ).replace(
+        "ld.shared.f32 %f1, [sbuf + %r4];",
+        "mov.u32 %r6, sbuf;\n        add.u32 %r6, %r6, %r4;\n        ld.shared.f32 %f1, [%r6];",
+    )
+
+    blobs = {
+        "lds": translate_ptx_to_rdna2_hsaco(ptx_lds, arch="gfx1032", block_size=32),
+        "shfl": translate_ptx_to_rdna2_hsaco(ptx_shfl, arch="gfx1032", block_size=32),
+        "cvt": translate_ptx_to_rdna2_hsaco(ptx_cvt, arch="gfx1032", block_size=64),
+        "atom": translate_ptx_to_rdna2_hsaco(ptx_atom, arch="gfx1032", block_size=64),
+    }
+    for tag, blob in blobs.items():
+        p = tmp_path / f"ptx_ext_{tag}.hsaco"
+        p.write_bytes(blob)
+        assert audit_hsaco(p, fail_on_spill=True, show_all=True) == 0
+    meta_lds = _extract_amdgpu_metadata(blobs["lds"])
+    assert meta_lds["amdhsa.kernels"][0][".group_segment_fixed_size"] == 128
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    rng = np.random.default_rng(2027)
+    with runner:
+        # 1. LDS reverse
+        x32 = rng.standard_normal(32).astype(np.float32)
+        mod_lds = runner.load_hsaco_bytes(blobs["lds"])
+        dx, dy = runner.upload(x32), runner.alloc_bytes(x32.nbytes)
+        runner.launch(runner.get_function(mod_lds, "ptx_lds_reverse32"), (1, 1, 1), (32, 1, 1), [dx, dy])
+        got_rev = runner.download(dy, (32,), np.float32)
+        assert np.array_equal(got_rev, x32[::-1])
+
+        # 2. Wave32 shfl.up inclusive prefix sum + shfl.idx lane-31 broadcast
+        mod_shfl = runner.load_hsaco_bytes(blobs["shfl"])
+        dtot = runner.alloc_bytes(x32.nbytes)
+        runner.launch(runner.get_function(mod_shfl, "ptx_prefix_sum32"), (1, 1, 1), (32, 1, 1), [dx, dy, dtot])
+        got_pre = runner.download(dy, (32,), np.float32)
+        got_tot = runner.download(dtot, (32,), np.float32)
+        ref_pre = np.cumsum(x32, dtype=np.float32)
+        assert float(np.max(np.abs(got_pre - ref_pre))) < 1e-5
+        assert float(np.max(np.abs(got_tot - ref_pre[-1]))) < 1e-5
+
+        # 3. Exact RNE BF16 & FP16 cvt + 16-bit global store
+        n_cvt = 256
+        xc = rng.uniform(-10.0, 10.0, size=(n_cvt,)).astype(np.float32)
+        mod_cvt = runner.load_hsaco_bytes(blobs["cvt"])
+        dxc = runner.upload(xc)
+        dbf = runner.alloc_bytes(n_cvt * 2)
+        df16rt = runner.alloc_bytes(n_cvt * 4)
+        runner.launch(
+            runner.get_function(mod_cvt, "ptx_bf16_fp16_roundtrip"),
+            ((n_cvt + 63) // 64, 1, 1),
+            (64, 1, 1),
+            [dxc, dbf, df16rt, ctypes.c_uint32(n_cvt)],
+        )
+        got_bf = runner.download(dbf, (n_cvt,), np.uint16)
+        got_f16rt = runner.download(df16rt, (n_cvt,), np.float32)
+        from chrono_engine.ml_ops import _f32_to_bf16_u16_ref
+        assert int(np.count_nonzero(got_bf != _f32_to_bf16_u16_ref(xc))) == 0
+        assert float(np.max(np.abs(got_f16rt - xc.astype(np.float16).astype(np.float32)))) == 0.0
+
+        # 4. Contended atom.global.add.u32 + atom.global.add.f32 (CAS loop across 4 blocks = 256 threads!)
+        n_at = 256
+        xa = rng.uniform(-2.0, 2.0, size=(n_at,)).astype(np.float32)
+        mod_at = runner.load_hsaco_bytes(blobs["atom"])
+        dxa = runner.upload(xa)
+        dsu = runner.upload(np.zeros((1,), dtype=np.uint32))
+        dsf = runner.upload(np.zeros((1,), dtype=np.float32))
+        runner.launch(
+            runner.get_function(mod_at, "ptx_contended_atomics"),
+            ((n_at + 63) // 64, 1, 1),
+            (64, 1, 1),
+            [dxa, dsu, dsf, ctypes.c_uint32(n_at)],
+        )
+        got_su = int(runner.download(dsu, (1,), np.uint32)[0])
+        got_sf = float(runner.download(dsf, (1,), np.float32)[0])
+        assert got_su == n_at
+        assert abs(got_sf - float(np.sum(xa, dtype=np.float64))) < 1e-4
