@@ -1,15 +1,18 @@
 """ChronoEngine — Bare-Metal Multi-Vendor Zero-Copy GPU Compute & ML/AI Engine.
 
 The pure, physics-free compute core behind `phystools/Chrono` (MITNC-1.0):
-  - `ChronoMLOps`: 13 single-pass, minimal-R/W, zero-spill CUDA/ROCm/Metal ML/AI kernels
-    (including exact O(B*D*T) Wave32 parallel associative linear scan)
-  - `ChronoVM`: single-launch persistent GPU bytecode mega-kernel (`0 us` inter-op dispatch)
+  - `ChronoMLOps`: 23 single-pass & linearized zero-spill CUDA/ROCm/Metal ML/AI kernels
+    (8-row/CTA Wave32 small-D norms & dwconv1d_ln, O(1) stateful & O(log T) multi-CTA
+    linear scan, O(N+K) GPU radix bucketing, O(log N) Blelloch prefix scan, zero-BLAS Wave32 GEMV)
+  - `ChronoVM` v2: LDS-hoisted single-launch persistent GPU bytecode mega-kernel (`0 us` inter-op dispatch)
   - `Chrono-ASM` (`chrono_engine.isa`): zero-compiler pure-Python RDNA2 binary `.hsaco`
-    encoder (6 ML kernels, 0 B spills), clean-room NVIDIA PTX -> RDNA2 Wave32 cross-ISA
-    compiler, 8-arch hand-scheduled AMDGPU ASM (`llvm-mc`), and direct NVIDIA PTX 8.x emitter
+    encoder (6 ML kernels, 0 B spills), clean-room O(N) NVIDIA PTX -> RDNA2 Wave32 cross-ISA
+    compiler (2D/3D grids, loops, lazy lgkmcnt, -60% VGPRs), CUDA 12.9 `sm_75..sm_120` SASS/PTX
+    opcode probe & silicon-tuned PTX 8.x emitters (`0 B` spills)
   - `ChronoHybridAutogradBridge`: flat-arena GPU backbone <-> PyTorch autograd head bridge
-  - `DualGpuPipeline`, `AsyncLayerPipeline`, `PinnedRingPrefetcher`, `MemmapFP16Bank`
-  - `ChronoDropInShim` (`123 KB` pure-compute CUDA Driver + Runtime + HIP C-ABI drop-in
+  - `DualGpuPipeline`, `AsyncLayerPipeline`, `PinnedRingPrefetcher`, `MemmapFP16Bank`,
+    `check_wddm_vram_budget`, `safe_cuda_available`
+  - `ChronoDropInShim` (lock-free pure-compute CUDA Driver + Runtime + HIP C-ABI drop-in
     with CUDA Graph capture/replay, direct PTX loading on AMD GPUs, and zero-dependency
     C++ ELF64 `.hsaco` KFD loader — zero graphics rendering APIs)
   - `verify_against_torch` & `run_ml_selftest`: one-line forward/backward gradcheck & parity
