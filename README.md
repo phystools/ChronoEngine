@@ -1,7 +1,7 @@
 ```text
  _________
 |_________|
- \:::::::/     C H R O N O   E N G I N E
+ \:::::::/     C H R O N O L O G I C   E N G I N E
   \:::::/      Bare-Metal Multi-Vendor GPU Compute Core
    \:::/       Zero-Copy · Single-Pass · Pure-ISA · ChronoVM
     ):(
@@ -11,30 +11,31 @@
 |_________|
 ```
 
-# ChronoEngine
+# ChronoLogic Engine
 
-**The standalone bare-metal GPU compute engine behind [`phystools/Chrono`](https://github.com/phystools/Chrono) — zero physics simulator bloat, built from first principles for zero-copy memory arenas, single-pass minimal-R/W fused ML/AI kernels, persistent mega-kernel execution, pure-ISA code generation, and lightweight drop-in runtime execution.**
+**The standalone bare-metal GPU compute engine behind [`phystools/ChronoLogic`](https://github.com/phystools/ChronoLogic) — zero physics simulator bloat, built from first principles for zero-copy memory arenas, single-pass minimal-R/W fused ML/AI kernels, persistent mega-kernel execution, pure-ISA code generation, and lightweight drop-in runtime execution.**
 
-[![Open In Colab: Bare-Metal ML Showcase](https://img.shields.io/badge/Colab-ChronoEngine%20Bare--Metal%20ML-f9ab00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/phystools/Chrono/blob/main/examples/chrono_engine_baremetal_ml_showcase.ipynb)
-[![Open In Colab: Isaac Lab & Blackwell Showcase](https://img.shields.io/badge/Colab-Isaac%20Lab%20%26%20Blackwell%20Showcase-f9ab00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/phystools/Chrono/blob/main/examples/chrono_isaac_lab_benchmark_showcase.ipynb)
+[![Open In Colab: Bare-Metal ML Showcase](https://img.shields.io/badge/Colab-ChronoLogic%20Engine%20Bare--Metal%20ML-f9ab00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/phystools/ChronoLogic/blob/main/examples/chrono_engine_baremetal_ml_showcase.ipynb)
+[![Open In Colab: Isaac Lab & Blackwell Showcase](https://img.shields.io/badge/Colab-Isaac%20Lab%20%26%20Blackwell%20Showcase-f9ab00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/phystools/ChronoLogic/blob/main/examples/chrono_isaac_lab_benchmark_showcase.ipynb)
+[![Docs: ChronoLogic](https://img.shields.io/badge/Docs-phystools.github.io%2FChronoLogic-3b82f6.svg)](https://phystools.github.io/ChronoLogic/)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Backends: CUDA | ROCm | Metal | Pure-ISA](https://img.shields.io/badge/Backends-CUDA%20%7C%20ROCm%20%7C%20Metal%20%7C%20Pure--ISA-10b981.svg)](#architecture)
 [![Kernels: 40/40 Zero-Spill](https://img.shields.io/badge/Compute%20Kernels-40%2F40%20Zero--Spill-6366f1.svg)](#verified-live-silicon-results)
 [![ChronoBLAS: 9 Kernels](https://img.shields.io/badge/ChronoBLAS-9%20Zero--Spill%20Kernels-ec4899.svg)](#2-chronoblas--9-zero-spill-gemm--fused-mlp-kernels)
-[![Companion Simulator: phystools/Chrono](https://img.shields.io/badge/Physics%20Simulator-phystools%2FChrono-f59e0b.svg)](https://github.com/phystools/Chrono)
+[![Companion Simulator: phystools/ChronoLogic](https://img.shields.io/badge/Physics%20Simulator-phystools%2FChronoLogic-f59e0b.svg)](https://github.com/phystools/ChronoLogic)
 
 ---
 
 ## Architecture
 
-**ChronoEngine (`v0.2.0`)** extracts the pure general-purpose GPU compute stack from `phystools/Chrono` into five tightly integrated, zero-bloat layers (`40/40` 3-way CUDA/ROCm/Metal ABI parity, `120/120 = 0 B` spill across `gfx1032/1035/1103`, `317/317` pytest PASS, zero eager `torch` import at module load time):
+**ChronoLogic Engine (`v0.2.0`)** extracts the pure general-purpose GPU compute stack from `phystools/ChronoLogic` into five tightly integrated, zero-bloat layers (`40/40` 3-way CUDA/ROCm/Metal ABI parity, `120/120 = 0 B` spill across `gfx1032/1035/1103`, `317/317` pytest PASS, zero eager `torch` import at module load time):
 
 ```mermaid
 flowchart LR
-    PY["Python SDK (chrono_engine)\nZero Hard PyTorch Import"] --> BLAS["ChronoBLAS (9 Zero-Spill Kernels)\nSplit-K Skinny · 64x64/128x64 · TC\nFused SwiGLU · Persistent MLP2"]
+    PY["Python SDK (chronologic_engine / chrono_engine)\nZero Hard PyTorch Import"] --> BLAS["ChronoBLAS (9 Zero-Spill Kernels)\nSplit-K Skinny · 64x64/128x64 · TC\nFused SwiGLU · Persistent MLP2"]
     PY --> ML["ChronoMLOps (30 Zero-Spill Kernels)\nfused_rgbd_patch_norm · multi-CTA prefix_scan\nO(N) radix_topk · 8-Warp attn_pool · RB-SOR Depth"]
     PY --> VM["ChronoVM v2 (Ops 9/10)\nSingle-Launch Persistent Mega-Kernel\n4,096 B LDS Bytecode + LDS WAVE32_GEMV"]
-    PY --> ASM["Chrono-ASM (chrono_engine.isa)\nnvidia_isa.py PTX 8.x TC/cp.async Emitter\nO(L log L) + O(1) Bitmask PTX -> RDNA2"]
+    PY --> ASM["Chrono-ASM (chronologic_engine.isa)\nnvidia_isa.py PTX 8.x TC/cp.async Emitter\nO(L log L) + O(1) Bitmask PTX -> RDNA2"]
     PY --> PIPE["Hybrid & Zero-Stall Pipelines\nChronoHybridAutogradBridge\nDualGpu · AsyncLayer · PinnedRing · MemmapFP16"]
     BLAS & ML & VM & ASM --> RT["Dynamic Pure-Compute Runtime (gpu_runtime.hpp)\nCUDA · ROCm (amdhip64_6) · Apple Metal 3/4 · iGPU\n2-Stage WDDM Poll · Non-Blocking Flush · External Streams"]
     PY --> SHIM["Lock-Free Pure-Compute CUDA/HIP Drop-In Shim\ncu* + cuda* + hip* + CUDA Graphs + PTX-on-AMD\nZero-Dep C++ ELF64 .hsaco KFD Loader (4.25 us/launch)"]
@@ -94,15 +95,21 @@ Standalone `chrono_blas` module (`9/9` CUDA/ROCm/Metal ABI parity, `0 B` spills 
 ## Quickstart
 
 ```bash
-git clone https://github.com/phystools/ChronoEngine.git
-cd ChronoEngine
+pip install chronologic-engine
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/phystools/ChronoLogicEngine.git
+cd ChronoLogicEngine
 pip install -e .
-chrono-engine-build --backend auto
+chronologic-engine-build --backend auto
 ```
 
 ```python
 import numpy as np
-import chrono_engine as ce
+import chronologic_engine as ce
 
 # 1. Single-pass zero-copy ML/AI kernels
 with ce.ChronoMLOps() as ops:
@@ -124,7 +131,9 @@ with ce.ChronoVM() as vm:
     ...
 ```
 
+> **Backwards Compatibility:** `import chrono_engine` (all `chrono_engine.*` submodules, plus the `chrono-engine-build` and `chrono-engine-bench` CLI entrypoints) remains 100% supported. `chronologic_engine` aliases `chrono_engine` with strict single-module identity, a single native runtime/DLL handle, and zero eager `torch` import.
+
 ## License
 
 Licensed under **[MITNC-1.0](LICENSE)** (MIT Non-Commercial License 1.0).
-For the full GPU rigid-body, soft-body, cloth, and Render2Sim2Real physics simulator powered by ChronoEngine, see **[`phystools/Chrono`](https://github.com/phystools/Chrono)**.
+For the full GPU rigid-body, soft-body, cloth, and Render2Sim2Real physics simulator powered by ChronoLogic Engine, see **[`phystools/ChronoLogic`](https://github.com/phystools/ChronoLogic)** and the **[ChronoLogic Documentation](https://phystools.github.io/ChronoLogic/)**.

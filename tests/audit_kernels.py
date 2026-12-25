@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Static Cross-Backend Kernel ABI, Line-Ending, Metal-Safety & Hygiene Auditor for ChronoEngine.
+"""Static Cross-Backend Kernel ABI, Line-Ending, Metal-Safety & Hygiene Auditor for ChronoLogic Engine.
 
 Runs on CPU-only CI in < 0.1 s with zero GPU requirement:
-  1. Verifies exact CUDA/ROCm <-> Apple Metal kernel symbol parity (13/13 pure compute kernels).
+  1. Verifies exact CUDA/ROCm <-> Apple Metal kernel symbol parity (40/40 pure compute kernels).
   2. Verifies every Metal kernel has a registered ABI signature in `metal_backend.mm`.
   3. Verifies zero C++ lambdas and zero `double` types in `.metal` sources.
   4. Verifies pure LF (`\\n`) line endings across all native/shell sources.
