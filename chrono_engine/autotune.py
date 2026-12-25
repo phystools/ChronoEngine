@@ -228,8 +228,9 @@ def _pick_metal_module(
     runtime `.metal` JIT + `MTLBinaryArchive` unlock native BF16, Metal 4, and MPP matmul.
     """
     metal_dir = NATIVE_DIR / "metal"
-    prefix = "chrono_engine_all"
-    src = metal_dir / "chrono_engine_all.metal"
+    is_blas = (kind == "blas")
+    prefix = "chrono_blas" if is_blas else "chrono_engine_all"
+    src = metal_dir / ("gpu_blas.metal" if is_blas else "chrono_engine_all.metal")
     generic_lib = NATIVE_DIR / f"{prefix}_metal.metallib"
 
     apple_family = detect_apple_gpu_family(profile, arch_name)
@@ -264,7 +265,7 @@ def _pick_metal_module(
 
 
 def _pick_cuda_module(kind: str, arch_name: str = "") -> Path:
-    prefix = "chrono_engine_all"
+    prefix = "chrono_blas" if kind == "blas" else "chrono_engine_all"
     cands: list[Path] = []
     if arch_name:
         cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.cubin")
@@ -280,7 +281,7 @@ def _pick_cuda_module(kind: str, arch_name: str = "") -> Path:
 
 
 def _pick_rocm_module(kind: str, arch_name: str = "") -> Path:
-    prefix = "chrono_engine_all"
+    prefix = "chrono_blas" if kind == "blas" else "chrono_engine_all"
     cands: list[Path] = []
     if arch_name:
         cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.hsaco")

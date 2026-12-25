@@ -74,14 +74,14 @@ struct MetalModule {
     std::vector<MetalFunc*> funcs;
 };
 
-// Exact C-ABI argument spec for all 24 ChronoEngine kernels:
+// Exact C-ABI argument spec for all 40 ChronoEngine kernels:
 //   'P' = 8-byte device pointer (64-bit gpuAddress or 0ULL)
 //   'Q' = 8-byte uint64 scalar
 //   'U' = 4-byte uint32/int32/float scalar
 //   'B' = HsParamBatch (336 bytes, 8-byte aligned)
 const char* lookup_kernel_arg_spec(const std::string& name) {
     static const std::unordered_map<std::string, const char*> kSpecs = {
-        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (23)
+        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (30)
         {"chrono_ml_residual_rmsnorm_f32",          "PPPPPUUU"},
         {"chrono_ml_residual_layernorm_f32",        "PPPPPPUUU"},
         {"chrono_ml_bias_act_f32",                  "PPPUUU"},
@@ -105,8 +105,25 @@ const char* lookup_kernel_arg_spec(const std::string& name) {
         {"chrono_ml_prefix_scan_u32",               "PPPU"},
         {"chrono_ml_radix_scatter_u32",             "PPPPPUUU"},
         {"chrono_ml_wave32_gemv_f32",               "PPPPUUUU"},
+        {"chrono_ml_fused_rgbd_patch_norm_f32",     "PPPPPPPPUUUUUUUU"},
+        {"chrono_ml_prefix_scan_block_u32",         "PPPU"},
+        {"chrono_ml_prefix_scan_add_u32",           "PPPPUU"},
+        {"chrono_ml_radix_topk_batched_f32",        "PPPUUUU"},
+        {"chrono_ml_aniso_depth_cond_f32",          "PPPUUUUU"},
+        {"chrono_ml_aniso_depth_rbsor_f32",         "PPPPPUUUUUUU"},
+        {"chrono_ml_depth_normals_f32",             "PPUUUUU"},
         // ChronoEngine Single-Launch Persistent Bytecode Mega-Kernel VM (1)
         {"chrono_vm_execute_f32",                   "PPUP"},
+        // ChronoBLAS High-Throughput Zero-Spill GEMM & Fused-GEMM Kernels (9)
+        {"chrono_blas_skinny_splitk_f32",           "PPPPPUUUUUU"},
+        {"chrono_blas_skinny_splitk_tc_u16",        "PPPPPPPUUUUUU"},
+        {"chrono_blas_splitk_reduce_epilogue_f32",  "PPPPPUUUUUU"},
+        {"chrono_blas_sgemm_64x64_f32",             "PPPPPUUUUUU"},
+        {"chrono_blas_sgemm_128x64_f32",            "PPPPPUUUUUU"},
+        {"chrono_blas_hgemm_tc_128x64_u16",         "PPPPPPPUUUUUU"},
+        {"chrono_blas_fused_swiglu_f32",            "PPPPPPUUUU"},
+        {"chrono_blas_fused_swiglu_tc_u16",         "PPPPPPPUUUU"},
+        {"chrono_blas_persistent_mlp2_f32",         "PPPPPPPUUUUUU"},
     };
     auto it = kSpecs.find(name);
     return (it != kSpecs.end()) ? it->second : nullptr;
@@ -202,8 +219,9 @@ bool is_physics_or_env_kernel(const std::string& name) {
 }
 
 bool is_multiple_of_32_kernel(const std::string& name) {
-    // All HyperSim physics, env, GEMM, and 256-thread PPO kernels always launch with threadgroup size % 32 == 0!
+    // All HyperSim physics, env, GEMM, ChronoBLAS, and 256-thread PPO kernels always launch with threadgroup size % 32 == 0!
     return is_physics_or_env_kernel(name)
+        || name.rfind("chrono_blas_", 0) == 0
         || name.rfind("hgemm_", 0) == 0
         || name.rfind("sgemm_", 0) == 0
         || name == "ppo_actor_loss_grad_f32"

@@ -12,6 +12,10 @@ for arch in $ARCHS; do
     "$CLANG" -x hip -std=c++17 --cuda-device-only -O3 -ffp-contract=fast -fno-fast-math --offload-arch="$arch" \
         -Wall -Wextra -Wno-unused-parameter \
         "$DIR/chrono_engine_all.gpu" -o "$DIR/chrono_engine_all_${arch}.hsaco"
+    echo "Compiling gpu_blas.gpu -> chrono_blas_${arch}.hsaco ..."
+    "$CLANG" -x hip -std=c++17 --cuda-device-only -O3 -ffp-contract=fast -fno-fast-math --offload-arch="$arch" \
+        -Wall -Wextra -Wno-unused-parameter \
+        "$DIR/gpu_blas.gpu" -o "$DIR/chrono_blas_${arch}.hsaco"
 done
 
 g++ -shared -fPIC -O3 -march=native -std=c++20 -Wall -Wextra -Wno-unused-parameter \

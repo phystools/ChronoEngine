@@ -524,6 +524,42 @@ class ChronoMLOps:
             c_uint32, c_uint32, c_uint32, c_uint32, c_int,
         ]
         L.cml_wave32_gemv_f32.restype = c_int
+        L.cml_fused_rgbd_patch_norm_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32,
+            c_uint32, c_float, c_float, c_int,
+        ]
+        L.cml_fused_rgbd_patch_norm_f32.restype = c_int
+        L.cml_radix_topk_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_int,
+        ]
+        L.cml_radix_topk_f32.restype = c_int
+        L.cml_aniso_depth_cond_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32,
+            c_float, c_float, c_int,
+        ]
+        L.cml_aniso_depth_cond_f32.restype = c_int
+        L.cml_aniso_depth_rbsor_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32,
+            c_float, c_float, c_float, c_float, c_int,
+        ]
+        L.cml_aniso_depth_rbsor_f32.restype = c_int
+        L.cml_anisotropic_depth_diffuse_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32, c_uint32, c_uint32,
+            c_float, c_float, c_float, c_float, c_float, c_float, c_int,
+        ]
+        L.cml_anisotropic_depth_diffuse_f32.restype = c_int
+        L.cml_depth_normals_f32.argtypes = [
+            c_void_p, c_uint64, c_uint64,
+            c_uint32, c_uint32, c_uint32,
+            c_float, c_float, c_float, c_int,
+        ]
+        L.cml_depth_normals_f32.restype = c_int
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -1459,13 +1495,11 @@ class ChronoMLOps:
         return_total: bool = False,
         sync: bool = True,
     ) -> Any:
-        """Exact O(log N) Blelloch work-efficient exclusive prefix scan in LDS (`N <= 1024`)."""
+        """Exact arbitrary-length multi-CTA O(log N) Blelloch exclusive prefix scan (0 host syncs!)."""
         if _is_torch_gpu_tensor(vals):
             import torch
             vc = vals.contiguous().view(-1)
             N = int(vc.numel())
-            if N > 1024:
-                raise ValueError(f"prefix_scan_u32 supports N <= 1024, got N={N}")
             out_pre = torch.empty_like(vc)
             out_tot = torch.empty((1,), device=vc.device, dtype=vc.dtype) if return_total else None
             rc = self.lib.cml_prefix_scan_u32(
@@ -1479,11 +1513,11 @@ class ChronoMLOps:
                 raise RuntimeError("cml_prefix_scan_u32 failed")
             return (out_pre.view(vals.shape), out_tot) if return_total else out_pre.view(vals.shape)
 
-        va = _as_contig_np(vals, np.uint32).ravel()
+        va_raw = _as_contig_np(vals, np.uint32)
+        orig_shape = va_raw.shape
+        va = va_raw.ravel()
         N = int(va.size)
-        if N > 1024:
-            raise ValueError(f"prefix_scan_u32 supports N <= 1024, got N={N}")
-        self._ensure_arena(max(N * 12, 64) + 4096)
+        self._ensure_arena(max(N * 8 + 4096, 4096))
         self.reset_arena()
         pin = 0
         spre = None
@@ -1496,7 +1530,7 @@ class ChronoMLOps:
         )
         if rc != 0:
             raise RuntimeError("cml_prefix_scan_u32 failed")
-        pre = self.download_pinned(spre, slot=0) if spre is not None else np.zeros((0,), dtype=np.uint32)
+        pre = self.download_pinned(spre, slot=0).reshape(orig_shape) if spre is not None else np.zeros(orig_shape, dtype=np.uint32)
         if return_total and stot is not None:
             tot = int(self.download_pinned(stot, slot=1)[0])
             return pre, tot
@@ -1660,6 +1694,555 @@ class ChronoMLOps:
         if rc != 0:
             raise RuntimeError("cml_wave32_gemv_f32 failed")
         return self.download_pinned(sy, slot=0)
+
+    # --- 24. Fused 1-Pass RGB-D / VLM ViT Patchify + Projection + Optional LayerNorm ---
+
+    def fused_rgbd_patch_norm(
+        self,
+        rgb_u8: Any,
+        depth_f32: Any = None,
+        patch_weight: Any = None,
+        patch_bias: Any = None,
+        ln_gamma: Any = None,
+        ln_beta: Any = None,
+        norm_stats: Any = None,
+        *,
+        patch_size: int = 16,
+        layernorm: bool = True,
+        hwc_patch: bool = False,
+        eps: float = 1e-5,
+        depth_max: float = 10.0,
+        sync: bool = True,
+    ) -> Any:
+        """Fused 1-pass RGB-D / VLM ViT patchify + linear projection + optional LayerNorm.
+
+        Zero intermediate NCHW FP32 image VRAM allocation! Accepts `[B, H, W, 3]` (or `[H, W, 3]`)
+        `uint8` RGB images, optional `[B, H, W]` `float32` depth, and optional `[D_out, C_in*P*P]`
+        (or 4D `[D_out, C_in, P, P]`) patch projection weights.
+        """
+        P = int(patch_size)
+        if P <= 0 or P > 16:
+            raise ValueError(f"fused_rgbd_patch_norm requires 1 <= patch_size <= 16, got {P}")
+        flags = (1 if layernorm else 0) | (2 if hwc_patch else 0)
+        inv_depth_max = (1.0 / float(depth_max)) if (depth_max is not None and float(depth_max) > 0.0) else 0.0
+
+        if _is_torch_gpu_tensor(rgb_u8):
+            import torch
+            rc_t = rgb_u8.contiguous()
+            squeeze_b = (rc_t.ndim == 3)
+            if squeeze_b:
+                rc_t = rc_t.unsqueeze(0)
+            if rc_t.ndim != 4 or int(rc_t.shape[3]) != 3:
+                raise ValueError(f"rgb_u8 must have shape (B, H, W, 3) or (H, W, 3), got {tuple(rgb_u8.shape)}")
+            B, H, W = int(rc_t.shape[0]), int(rc_t.shape[1]), int(rc_t.shape[2])
+            if H < P or W < P:
+                raise ValueError(f"Image ({H}, {W}) smaller than patch_size={P}")
+            dc_t = depth_f32.contiguous() if depth_f32 is not None else None
+            if dc_t is not None and dc_t.ndim == 2:
+                dc_t = dc_t.unsqueeze(0)
+            C_in = 4 if dc_t is not None else 3
+            patch_dim = C_in * P * P
+            pw_t = patch_weight.contiguous() if patch_weight is not None else None
+            if pw_t is not None:
+                if pw_t.ndim == 4:
+                    pw_t = pw_t.reshape(int(pw_t.shape[0]), -1)
+                if pw_t.ndim != 2 or int(pw_t.shape[1]) != patch_dim:
+                    raise ValueError(f"patch_weight expected (*, {patch_dim}), got {tuple(patch_weight.shape)}")
+                D_out = int(pw_t.shape[0])
+            else:
+                D_out = patch_dim
+            pb_t = patch_bias.contiguous() if patch_bias is not None else None
+            lg_t = ln_gamma.contiguous() if ln_gamma is not None else None
+            lb_t = ln_beta.contiguous() if ln_beta is not None else None
+            ns_t = norm_stats.contiguous() if norm_stats is not None else None
+            n_patches = (H // P) * (W // P)
+            out = torch.empty((B, n_patches, D_out), device=rc_t.device, dtype=torch.float32)
+            rc = self.lib.cml_fused_rgbd_patch_norm_f32(
+                self.handle,
+                int(rc_t.data_ptr()),
+                int(dc_t.data_ptr()) if dc_t is not None else 0,
+                int(pw_t.data_ptr()) if pw_t is not None else 0,
+                int(pb_t.data_ptr()) if pb_t is not None else 0,
+                int(lg_t.data_ptr()) if lg_t is not None else 0,
+                int(lb_t.data_ptr()) if lb_t is not None else 0,
+                int(ns_t.data_ptr()) if ns_t is not None else 0,
+                int(out.data_ptr()),
+                B, H, W, P, D_out, flags, float(eps), float(inv_depth_max), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_fused_rgbd_patch_norm_f32 failed")
+            return out[0] if squeeze_b else out
+
+        rgb = _as_contig_np(rgb_u8, np.uint8)
+        squeeze_b = (rgb.ndim == 3)
+        if squeeze_b:
+            rgb = rgb[None, ...]
+        if rgb.ndim != 4 or rgb.shape[3] != 3:
+            raise ValueError(f"rgb_u8 must have shape (B, H, W, 3) or (H, W, 3), got {rgb_u8.shape}")
+        B, H, W, _ = rgb.shape
+        if H < P or W < P:
+            raise ValueError(f"Image ({H}, {W}) smaller than patch_size={P}")
+        dep = _as_contig_np(depth_f32, np.float32) if depth_f32 is not None else None
+        if dep is not None and dep.ndim == 2:
+            dep = dep[None, ...]
+        C_in = 4 if dep is not None else 3
+        patch_dim = C_in * P * P
+        pw = _as_contig_np(patch_weight, np.float32) if patch_weight is not None else None
+        if pw is not None:
+            if pw.ndim == 4:
+                pw = np.ascontiguousarray(pw.reshape(pw.shape[0], -1))
+            if pw.ndim != 2 or pw.shape[1] != patch_dim:
+                raise ValueError(f"patch_weight expected (*, {patch_dim}), got {patch_weight.shape}")
+            D_out = int(pw.shape[0])
+        else:
+            D_out = patch_dim
+        pb = _as_contig_np(patch_bias, np.float32) if patch_bias is not None else None
+        lg = _as_contig_np(ln_gamma, np.float32) if ln_gamma is not None else None
+        lb = _as_contig_np(ln_beta, np.float32) if ln_beta is not None else None
+        ns = _as_contig_np(norm_stats, np.float32).ravel() if norm_stats is not None else None
+        if ns is not None and ns.size != 6:
+            raise ValueError(f"norm_stats must have 6 floats [mean_rgb, inv_std_rgb], got {ns.size}")
+
+        n_patches = (H // P) * (W // P)
+        need = (
+            rgb.nbytes
+            + (dep.nbytes if dep is not None else 0)
+            + (pw.nbytes if pw is not None else 0)
+            + D_out * 16
+            + B * n_patches * D_out * 4
+            + 16384
+        )
+        self._ensure_arena(need)
+        self.reset_arena()
+        prgb, _ = self._stage_np(rgb, np.uint8, slot=0)
+        pdep, _ = self._stage_np(dep, np.float32, slot=1)
+        ppw, _ = self._stage_np(pw, np.float32, slot=0)
+        ppb, _ = self._stage_np(pb, np.float32, slot=1)
+        plg, _ = self._stage_np(lg, np.float32, slot=0)
+        plb, _ = self._stage_np(lb, np.float32, slot=1)
+        pns, _ = self._stage_np(ns, np.float32, slot=0)
+        sout = self.alloc_slice((B, n_patches, D_out), np.float32)
+        rc = self.lib.cml_fused_rgbd_patch_norm_f32(
+            self.handle, prgb, pdep, ppw, ppb, plg, plb, pns, sout.ptr,
+            B, H, W, P, D_out, flags, float(eps), float(inv_depth_max), 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_fused_rgbd_patch_norm_f32 failed")
+        out = self.download_pinned(sout, slot=0)
+        return out[0] if squeeze_b else out
+
+    # --- 27. Single-Kernel Batched O(N) Radix Top-K / Elite Select ---
+
+    def radix_topk(
+        self,
+        scores: Any,
+        k: int,
+        *,
+        largest: bool = True,
+        sorted: bool = True,
+        sync: bool = True,
+    ) -> tuple[Any, Any]:
+        """Single-kernel batched O(N) radix top-K / elite select (`0` DRAM scratch writes!).
+
+        Args:
+            scores: shape `(..., N)` float32 tensor or ndarray.
+            k: number of top elements to select (`1 <= k <= N`).
+            largest: if True select largest K, else smallest K.
+            sorted: if True return selected items in exact sorted order with deterministic
+                    ascending-index tie-breaking; if False return exact top-K multiset in O(N).
+        Returns:
+            `(values, indices)` with shapes `(..., k)` (`float32`, `int32`).
+        """
+        K = int(k)
+        flags = (1 if largest else 0) | (2 if sorted else 0)
+        if _is_torch_gpu_tensor(scores):
+            import torch
+            sc = scores.contiguous()
+            if sc.ndim < 1:
+                raise ValueError(f"radix_topk requires at least 1D scores, got shape {tuple(sc.shape)}")
+            N = int(sc.shape[-1])
+            if K <= 0 or K > N:
+                raise ValueError(f"radix_topk requires 1 <= k <= N ({N}), got k={K}")
+            B = int(sc.numel() // N)
+            out_shape = tuple(sc.shape[:-1]) + (K,)
+            vals = torch.empty(out_shape, device=sc.device, dtype=torch.float32)
+            idx = torch.empty(out_shape, device=sc.device, dtype=torch.int32)
+            rc = self.lib.cml_radix_topk_f32(
+                self.handle, int(sc.data_ptr()), int(vals.data_ptr()), int(idx.data_ptr()),
+                B, N, K, flags, int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_radix_topk_f32 failed")
+            return vals, idx
+
+        sa = _as_contig_np(scores, np.float32)
+        if sa.ndim < 1:
+            raise ValueError(f"radix_topk requires at least 1D scores, got shape {sa.shape}")
+        N = int(sa.shape[-1])
+        if K <= 0 or K > N:
+            raise ValueError(f"radix_topk requires 1 <= k <= N ({N}), got k={K}")
+        B = int(sa.size // N)
+        out_shape = sa.shape[:-1] + (K,)
+        self._ensure_arena(sa.nbytes + B * K * 8 + 8192)
+        self.reset_arena()
+        psc, _ = self._stage_np(sa, np.float32, slot=0)
+        sval = self.alloc_slice(out_shape, np.float32)
+        sidx = self.alloc_slice(out_shape, np.int32)
+        rc = self.lib.cml_radix_topk_f32(
+            self.handle, psc, sval.ptr, sidx.ptr, B, N, K, flags, 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_radix_topk_f32 failed")
+        return self.download_pinned(sval, slot=0), self.download_pinned(sidx, slot=1)
+
+    # --- 28..30. O(HW) Anisotropic Depth Diffusion & Outward Pinhole Surface Normals ---
+
+    def aniso_depth_cond(
+        self,
+        guide: Any,
+        channel_weights: Any = None,
+        *,
+        sigma: float = 0.1,
+        min_cond: float = 0.0,
+        sync: bool = True,
+    ) -> Any:
+        """Compute 4-neighbor Perona-Malik edge conductivities `cond[4, H, W]` (`N, S, E, W`) in VRAM.
+
+        Args:
+            guide: shape `(C, H, W)` or `(B, C, H, W)` (or `(H, W)` treated as `C=1`).
+            channel_weights: optional shape `(C,)` per-channel positive weights.
+            sigma: Perona-Malik edge scale (`c = exp(-||dg||^2 / sigma^2)`).
+            min_cond: lower conductivity floor for in-bounds edges (borders stay `0.0`).
+        """
+        sigma_safe = max(float(sigma), 1e-12)
+        inv_sigma2 = 1.0 / (sigma_safe * sigma_safe)
+
+        if _is_torch_gpu_tensor(guide):
+            import torch
+            gc = guide.contiguous()
+            squeeze_b = False
+            if gc.ndim == 2:
+                gc = gc.unsqueeze(0).unsqueeze(0)
+                squeeze_b = True
+            elif gc.ndim == 3:
+                gc = gc.unsqueeze(0)
+                squeeze_b = True
+            elif gc.ndim != 4:
+                raise ValueError(f"guide must be 2D/3D/4D, got shape {tuple(guide.shape)}")
+            B, C, H, W = int(gc.shape[0]), int(gc.shape[1]), int(gc.shape[2]), int(gc.shape[3])
+            cw = channel_weights.contiguous() if channel_weights is not None else None
+            if cw is not None and int(cw.numel()) != C:
+                raise ValueError(f"channel_weights expected {C} elements, got {int(cw.numel())}")
+            out = torch.empty((B, 4, H, W), device=gc.device, dtype=torch.float32)
+            rc = self.lib.cml_aniso_depth_cond_f32(
+                self.handle,
+                int(gc.data_ptr()),
+                int(cw.data_ptr()) if cw is not None else 0,
+                int(out.data_ptr()),
+                B, C, H, W, float(inv_sigma2), float(min_cond), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_aniso_depth_cond_f32 failed")
+            return out[0] if squeeze_b else out
+
+        ga = _as_contig_np(guide, np.float32)
+        squeeze_b = False
+        if ga.ndim == 2:
+            ga = ga[None, None, :, :]
+            squeeze_b = True
+        elif ga.ndim == 3:
+            ga = ga[None, :, :, :]
+            squeeze_b = True
+        elif ga.ndim != 4:
+            raise ValueError(f"guide must be 2D/3D/4D, got shape {ga.shape}")
+        B, C, H, W = ga.shape
+        cwa = _as_contig_np(channel_weights, np.float32).ravel() if channel_weights is not None else None
+        if cwa is not None and cwa.size != C:
+            raise ValueError(f"channel_weights expected {C} elements, got {cwa.size}")
+        need = ga.nbytes + (cwa.nbytes if cwa is not None else 0) + B * 4 * H * W * 4 + 8192
+        self._ensure_arena(need)
+        self.reset_arena()
+        pg, _ = self._stage_np(ga, np.float32, slot=0)
+        pcw, _ = self._stage_np(cwa, np.float32, slot=1)
+        sout = self.alloc_slice((B, 4, H, W), np.float32)
+        rc = self.lib.cml_aniso_depth_cond_f32(
+            self.handle, pg, pcw, sout.ptr, B, C, H, W, float(inv_sigma2), float(min_cond), 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_aniso_depth_cond_f32 failed")
+        out = self.download_pinned(sout, slot=0)
+        return out[0] if squeeze_b else out
+
+    def aniso_depth_rbsor_step(
+        self,
+        depth: Any,
+        cond: Any,
+        z_meas: Any = None,
+        valid_mask: Any = None,
+        *,
+        parity: int = 0,
+        omega: float = 1.65,
+        lambda_data: float = 0.25,
+        env_abs: float = 0.0,
+        env_quad: float = 0.0,
+        in_place: bool = False,
+        sync: bool = True,
+    ) -> Any:
+        """Execute one Red-Black SOR pass (`parity in {0, 1}`) over `depth` using `cond[4, H, W]`."""
+        p = int(parity) & 1
+        if _is_torch_gpu_tensor(depth) and _is_torch_gpu_tensor(cond):
+            import torch
+            dc = depth.contiguous() if not in_place else depth
+            if in_place and not dc.is_contiguous():
+                raise ValueError("in_place=True requires a contiguous depth tensor")
+            squeeze_b = (dc.ndim == 2)
+            dc_v = dc.unsqueeze(0) if squeeze_b else dc
+            if dc_v.ndim != 3:
+                raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {tuple(depth.shape)}")
+            B, H, W = int(dc_v.shape[0]), int(dc_v.shape[1]), int(dc_v.shape[2])
+            cc = cond.contiguous()
+            cc_v = cc.unsqueeze(0) if cc.ndim == 3 else cc
+            if tuple(cc_v.shape) != (B, 4, H, W):
+                raise ValueError(f"cond expected {(B, 4, H, W)}, got {tuple(cond.shape)}")
+            zm_t = z_meas.contiguous() if z_meas is not None else None
+            vm_t = valid_mask.contiguous() if valid_mask is not None else None
+            out = dc_v if in_place else torch.empty_like(dc_v)
+            rc = self.lib.cml_aniso_depth_rbsor_f32(
+                self.handle,
+                int(dc_v.data_ptr()),
+                int(cc_v.data_ptr()),
+                int(zm_t.data_ptr()) if zm_t is not None else 0,
+                int(vm_t.data_ptr()) if vm_t is not None else 0,
+                int(out.data_ptr()),
+                B, H, W, p, float(omega), float(lambda_data), float(env_abs), float(env_quad), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_aniso_depth_rbsor_f32 failed")
+            return out[0] if squeeze_b else out
+
+        da = _as_contig_np(depth, np.float32)
+        squeeze_b = (da.ndim == 2)
+        if squeeze_b:
+            da = da[None, :, :]
+        if da.ndim != 3:
+            raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {depth.shape}")
+        B, H, W = da.shape
+        ca = _as_contig_np(cond, np.float32)
+        if ca.ndim == 3:
+            ca = ca[None, :, :, :]
+        if ca.shape != (B, 4, H, W):
+            raise ValueError(f"cond expected {(B, 4, H, W)}, got {cond.shape}")
+        zma = _as_contig_np(z_meas, np.float32) if z_meas is not None else None
+        if zma is not None and zma.ndim == 2:
+            zma = zma[None, :, :]
+        vma = _as_contig_np(valid_mask, np.float32) if valid_mask is not None else None
+        if vma is not None and vma.ndim == 2:
+            vma = vma[None, :, :]
+        need = da.nbytes * (3 if not in_place else 2) + ca.nbytes + (zma.nbytes if zma is not None else 0) + (vma.nbytes if vma is not None else 0) + 8192
+        self._ensure_arena(need)
+        self.reset_arena()
+        sd_in = self.alloc_slice(da.shape, np.float32)
+        self.upload_pinned(da, sd_in, slot=0, sync=False)
+        pc, _ = self._stage_np(ca, np.float32, slot=1)
+        pzm, _ = self._stage_np(zma, np.float32, slot=0)
+        pvm, _ = self._stage_np(vma, np.float32, slot=1)
+        sd_out = sd_in if in_place else self.alloc_slice(da.shape, np.float32)
+        rc = self.lib.cml_aniso_depth_rbsor_f32(
+            self.handle,
+            sd_in.ptr, pc, pzm, pvm, sd_out.ptr,
+            B, H, W, p, float(omega), float(lambda_data), float(env_abs), float(env_quad), 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_aniso_depth_rbsor_f32 failed")
+        out = self.download_pinned(sd_out, slot=0)
+        return out[0] if squeeze_b else out
+
+    def anisotropic_depth_diffuse(
+        self,
+        depth: Any,
+        guide: Any,
+        z_meas: Any = None,
+        valid_mask: Any = None,
+        iters: int = 16,
+        omega: float = 1.65,
+        sigma: float = 0.1,
+        lambda_data: float = 0.25,
+        env_abs: float = 0.0,
+        env_quad: float = 0.0,
+        *,
+        channel_weights: Any = None,
+        min_cond: float = 0.0,
+        in_place: bool = False,
+        sync: bool = True,
+    ) -> Any:
+        """Fused O(HW) anisotropic depth diffusion (`1` cond + `2 * iters` Red-Black SOR, `0` intermediate host syncs).
+
+        Args:
+            depth: initial depth `(H, W)` or `(B, H, W)` (`float32`).
+            guide: multi-channel edge guide `(C, H, W)` or `(B, C, H, W)` (or `(H, W)` for `C=1`).
+            z_meas: optional measured depth `(H, W)` or `(B, H, W)` for data fidelity & envelope clamp.
+            valid_mask: optional validity/confidence mask `(H, W)` or `(B, H, W)` (defaults to `z_meas > 0`).
+            iters: number of full Red+Black SOR iterations (`2 * iters` checkerboard passes).
+            omega: SOR relaxation parameter (`1.65` default; converges for `0 < omega < 2`).
+            sigma: Perona-Malik edge scale (`c = exp(-||dg||^2 / sigma^2)`).
+            lambda_data: data fidelity weight toward `z_meas` on valid pixels.
+            env_abs: additive quantization-envelope radius around valid `z_meas` (`0.0` disables if `env_quad == 0`).
+            env_quad: quadratic quantization-envelope coefficient (`env = env_abs + env_quad * z_meas^2`).
+        """
+        n_iters = max(int(iters), 0)
+        if _is_torch_gpu_tensor(depth) and _is_torch_gpu_tensor(guide):
+            import torch
+            dc = depth.contiguous() if not in_place else depth
+            if in_place and not dc.is_contiguous():
+                raise ValueError("in_place=True requires a contiguous depth tensor")
+            squeeze_b = (dc.ndim == 2)
+            dc_v = dc.unsqueeze(0) if squeeze_b else dc
+            if dc_v.ndim != 3:
+                raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {tuple(depth.shape)}")
+            B, H, W = int(dc_v.shape[0]), int(dc_v.shape[1]), int(dc_v.shape[2])
+            gc = guide.contiguous()
+            if squeeze_b and gc.ndim == 2:
+                gc_v = gc.unsqueeze(0).unsqueeze(0)
+            elif squeeze_b and gc.ndim == 3:
+                gc_v = gc.unsqueeze(0)
+            else:
+                gc_v = gc
+            if gc_v.ndim != 4 or int(gc_v.shape[0]) != B or int(gc_v.shape[2]) != H or int(gc_v.shape[3]) != W:
+                raise ValueError(f"guide expected (B={B}, C, H={H}, W={W}), got {tuple(guide.shape)}")
+            C = int(gc_v.shape[1])
+            cw_t = channel_weights.contiguous() if channel_weights is not None else None
+            zm_t = z_meas.contiguous() if z_meas is not None else None
+            vm_t = valid_mask.contiguous() if valid_mask is not None else None
+            out = dc_v if in_place else torch.empty_like(dc_v)
+            rc = self.lib.cml_anisotropic_depth_diffuse_f32(
+                self.handle,
+                int(dc_v.data_ptr()),
+                int(gc_v.data_ptr()),
+                int(cw_t.data_ptr()) if cw_t is not None else 0,
+                int(zm_t.data_ptr()) if zm_t is not None else 0,
+                int(vm_t.data_ptr()) if vm_t is not None else 0,
+                0,
+                int(out.data_ptr()),
+                B, C, H, W, n_iters,
+                float(omega), float(sigma), float(lambda_data),
+                float(env_abs), float(env_quad), float(min_cond),
+                int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_anisotropic_depth_diffuse_f32 failed")
+            return out[0] if squeeze_b else out
+
+        da = _as_contig_np(depth, np.float32)
+        squeeze_b = (da.ndim == 2)
+        if squeeze_b:
+            da = da[None, :, :]
+        if da.ndim != 3:
+            raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {depth.shape}")
+        B, H, W = da.shape
+        ga = _as_contig_np(guide, np.float32)
+        if squeeze_b and ga.ndim == 2:
+            ga = ga[None, None, :, :]
+        elif squeeze_b and ga.ndim == 3:
+            ga = ga[None, :, :, :]
+        if ga.ndim != 4 or ga.shape[0] != B or ga.shape[2] != H or ga.shape[3] != W:
+            raise ValueError(f"guide expected (B={B}, C, H={H}, W={W}), got {guide.shape}")
+        C = int(ga.shape[1])
+        cwa = _as_contig_np(channel_weights, np.float32).ravel() if channel_weights is not None else None
+        if cwa is not None and cwa.size != C:
+            raise ValueError(f"channel_weights expected {C} elements, got {cwa.size}")
+        zma = _as_contig_np(z_meas, np.float32) if z_meas is not None else None
+        if zma is not None and zma.ndim == 2:
+            zma = zma[None, :, :]
+        if zma is not None and zma.shape != (B, H, W):
+            raise ValueError(f"z_meas expected {(B, H, W)}, got {zma.shape}")
+        vma = _as_contig_np(valid_mask, np.float32) if valid_mask is not None else None
+        if vma is not None and vma.ndim == 2:
+            vma = vma[None, :, :]
+        if vma is not None and vma.shape != (B, H, W):
+            raise ValueError(f"valid_mask expected {(B, H, W)}, got {vma.shape}")
+
+        cond_bytes = B * 4 * H * W * 4
+        need = (
+            da.nbytes
+            + ga.nbytes
+            + (cwa.nbytes if cwa is not None else 0)
+            + (zma.nbytes if zma is not None else 0)
+            + (vma.nbytes if vma is not None else 0)
+            + cond_bytes
+            + 16384
+        )
+        self._ensure_arena(need)
+        self.reset_arena()
+        sd = self.alloc_slice(da.shape, np.float32)
+        self.upload_pinned(da, sd, slot=0, sync=False)
+        pg, _ = self._stage_np(ga, np.float32, slot=1)
+        pcw, _ = self._stage_np(cwa, np.float32, slot=0)
+        pzm, _ = self._stage_np(zma, np.float32, slot=1)
+        pvm, _ = self._stage_np(vma, np.float32, slot=0)
+        scond = self.alloc_slice((B, 4, H, W), np.float32)
+        rc = self.lib.cml_anisotropic_depth_diffuse_f32(
+            self.handle,
+            sd.ptr, pg, pcw, pzm, pvm, scond.ptr, sd.ptr,
+            B, C, H, W, n_iters,
+            float(omega), float(sigma), float(lambda_data),
+            float(env_abs), float(env_quad), float(min_cond),
+            1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_anisotropic_depth_diffuse_f32 failed")
+        out = self.download_pinned(sd, slot=0)
+        return out[0] if squeeze_b else out
+
+    def depth_normals(
+        self,
+        depth: Any,
+        fx: float,
+        fy: float | None = None,
+        *,
+        z_min: float = 1e-3,
+        sync: bool = True,
+    ) -> Any:
+        """Compute unit outward pinhole surface normals `normals[3, H, W]` from metric depth.
+
+        Unified camera-facing sign convention: `n = normalize(+gx * fx / z, -gy * fy / z, -1.0f)`
+        with central differences, one-sided boundary/void guards, and `(0, 0, -1)` fallback where `z <= z_min`.
+        """
+        eff_fy = float(fx) if fy is None else float(fy)
+        if _is_torch_gpu_tensor(depth):
+            import torch
+            dc = depth.contiguous()
+            squeeze_b = (dc.ndim == 2)
+            dc_v = dc.unsqueeze(0) if squeeze_b else dc
+            if dc_v.ndim != 3:
+                raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {tuple(depth.shape)}")
+            B, H, W = int(dc_v.shape[0]), int(dc_v.shape[1]), int(dc_v.shape[2])
+            out = torch.empty((B, 3, H, W), device=dc.device, dtype=torch.float32)
+            rc = self.lib.cml_depth_normals_f32(
+                self.handle, int(dc_v.data_ptr()), int(out.data_ptr()),
+                B, H, W, float(fx), eff_fy, float(z_min), int(bool(sync)),
+            )
+            if rc != 0:
+                raise RuntimeError("cml_depth_normals_f32 failed")
+            return out[0] if squeeze_b else out
+
+        da = _as_contig_np(depth, np.float32)
+        squeeze_b = (da.ndim == 2)
+        if squeeze_b:
+            da = da[None, :, :]
+        if da.ndim != 3:
+            raise ValueError(f"depth must be (H, W) or (B, H, W), got shape {depth.shape}")
+        B, H, W = da.shape
+        self._ensure_arena(da.nbytes + B * 3 * H * W * 4 + 8192)
+        self.reset_arena()
+        pd, _ = self._stage_np(da, np.float32, slot=0)
+        sout = self.alloc_slice((B, 3, H, W), np.float32)
+        rc = self.lib.cml_depth_normals_f32(
+            self.handle, pd, sout.ptr, B, H, W, float(fx), eff_fy, float(z_min), 1,
+        )
+        if rc != 0:
+            raise RuntimeError("cml_depth_normals_f32 failed")
+        out = self.download_pinned(sout, slot=0)
+        return out[0] if squeeze_b else out
 
 
 def ref_linear_scan(a: np.ndarray, b: np.ndarray, *, channel_first: bool = True) -> np.ndarray:
@@ -1847,3 +2430,418 @@ def ref_wave32_gemv(
     if act is not None:
         y = ref_bias_act(y, None, act=act)
     return y.astype(np.float32)
+
+
+def ref_fused_rgbd_patch_norm(
+    rgb_u8: np.ndarray,
+    depth_f32: np.ndarray | None = None,
+    patch_weight: np.ndarray | None = None,
+    patch_bias: np.ndarray | None = None,
+    ln_gamma: np.ndarray | None = None,
+    ln_beta: np.ndarray | None = None,
+    norm_stats: np.ndarray | None = None,
+    *,
+    patch_size: int = 16,
+    layernorm: bool = True,
+    hwc_patch: bool = False,
+    eps: float = 1e-5,
+    depth_max: float = 10.0,
+) -> np.ndarray:
+    """Exact pure-NumPy reference for `chrono_ml_fused_rgbd_patch_norm_f32`."""
+    P = int(patch_size)
+    rgb = np.asarray(rgb_u8, dtype=np.uint8)
+    squeeze_b = (rgb.ndim == 3)
+    if squeeze_b:
+        rgb = rgb[None, ...]
+    B, H, W, _ = rgb.shape
+    gh, gw = H // P, W // P
+    img_rgb = rgb[:, : gh * P, : gw * P, :].astype(np.float32) * np.float32(1.0 / 255.0)
+    if norm_stats is not None:
+        ns = np.asarray(norm_stats, dtype=np.float32).ravel()
+        img_rgb = (img_rgb - ns[:3][None, None, None, :]) * ns[3:6][None, None, None, :]
+
+    if depth_f32 is not None:
+        dep = np.asarray(depth_f32, dtype=np.float32)
+        if dep.ndim == 2:
+            dep = dep[None, ...]
+        dep = dep[:, : gh * P, : gw * P]
+        inv_dm = (1.0 / float(depth_max)) if (depth_max is not None and float(depth_max) > 0.0) else 0.0
+        finite = np.isfinite(dep)
+        if inv_dm > 0.0:
+            dep_n = np.where(finite, np.clip(dep * np.float32(inv_dm), np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+        else:
+            dep_n = np.where(finite, dep, np.float32(0.0))
+        img = np.concatenate([img_rgb, dep_n[..., None]], axis=-1).astype(np.float32)
+    else:
+        img = img_rgb.astype(np.float32)
+
+    C_in = img.shape[-1]
+    # Reshape [B, gh, P, gw, P, C_in] -> [B, gh*gw, P, P, C_in]
+    patches = img.reshape(B, gh, P, gw, P, C_in).transpose(0, 1, 3, 2, 4, 5).reshape(B, gh * gw, P, P, C_in)
+    if hwc_patch:
+        flat = patches.reshape(B, gh * gw, P * P * C_in)
+    else:
+        # CHW Conv2d layout: [B, n_patches, C_in, P, P] -> [B, n_patches, C_in * P * P]
+        flat = patches.transpose(0, 1, 4, 2, 3).reshape(B, gh * gw, C_in * P * P)
+
+    if patch_weight is not None:
+        pw = np.asarray(patch_weight, dtype=np.float32)
+        if pw.ndim == 4:
+            pw = pw.reshape(pw.shape[0], -1)
+        tokens = np.matmul(flat, pw.T).astype(np.float32)
+    else:
+        tokens = flat.astype(np.float32)
+
+    if patch_bias is not None:
+        tokens = (tokens + np.asarray(patch_bias, dtype=np.float32)[None, None, :]).astype(np.float32)
+
+    if layernorm:
+        tokens, _ = ref_residual_layernorm(tokens, None, ln_gamma, ln_beta, eps=eps)
+
+    return tokens[0] if squeeze_b else tokens
+
+
+def ref_radix_topk(
+    scores: np.ndarray,
+    k: int,
+    *,
+    largest: bool = True,
+    sorted: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact pure-NumPy reference for batched top-K selection with deterministic tie-breaking."""
+    sa = np.asarray(scores, dtype=np.float32)
+    K = int(k)
+    N = int(sa.shape[-1])
+    if K <= 0 or K > N:
+        raise ValueError(f"ref_radix_topk requires 1 <= k <= N ({N}), got k={K}")
+    orig_prefix = sa.shape[:-1]
+    flat = sa.reshape(-1, N)
+    B = flat.shape[0]
+    out_vals = np.empty((B, K), dtype=np.float32)
+    out_idx = np.empty((B, K), dtype=np.int32)
+    for b in range(B):
+        row = flat[b]
+        u = np.ascontiguousarray(row, dtype=np.float32).view(np.uint32)
+        is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+        u_canon = np.where(u == np.uint32(0x80000000), np.uint32(0), u)
+        mask = np.where((u_canon & np.uint32(0x80000000)) != 0, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
+        asc = u_canon ^ mask
+        keys = (~asc) if largest else asc
+        keys = np.where(is_nan, np.uint32(0xFFFFFFFF), keys)
+        # Stable argsort breaks ties by smaller original index, matching GPU kernel!
+        order = np.argsort(keys, kind="stable")[:K]
+        out_idx[b] = order.astype(np.int32)
+        out_vals[b] = row[order]
+    return out_vals.reshape(orig_prefix + (K,)), out_idx.reshape(orig_prefix + (K,))
+
+
+def ref_aniso_depth_cond(
+    guide: np.ndarray,
+    channel_weights: np.ndarray | None = None,
+    *,
+    sigma: float = 0.1,
+    min_cond: float = 0.0,
+) -> np.ndarray:
+    """Exact FP64 pure-NumPy reference for `chrono_ml_aniso_depth_cond_f32` (`N, S, E, W`)."""
+    g = np.asarray(guide, dtype=np.float64)
+    squeeze_b = False
+    if g.ndim == 2:
+        g = g[None, None, :, :]
+        squeeze_b = True
+    elif g.ndim == 3:
+        g = g[None, :, :, :]
+        squeeze_b = True
+    elif g.ndim != 4:
+        raise ValueError(f"guide must be 2D/3D/4D, got shape {g.shape}")
+    B, C, H, W = g.shape
+    w = (
+        np.asarray(channel_weights, dtype=np.float64).reshape(1, C, 1, 1)
+        if channel_weights is not None
+        else np.ones((1, C, 1, 1), dtype=np.float64)
+    )
+    sigma_safe = max(float(sigma), 1e-12)
+    inv_s2 = 1.0 / (sigma_safe * sigma_safe)
+    floor_c = max(float(min_cond), 0.0)
+    cond = np.zeros((B, 4, H, W), dtype=np.float64)
+    if H > 1:
+        dn = g[:, :, 1:, :] - g[:, :, :-1, :]
+        d2n = np.sum(w * (dn * dn), axis=1)
+        cond[:, 0, 1:, :] = np.maximum(np.exp(-d2n * inv_s2), floor_c)
+        cond[:, 1, :-1, :] = cond[:, 0, 1:, :]
+    if W > 1:
+        de = g[:, :, :, :-1] - g[:, :, :, 1:]
+        d2e = np.sum(w * (de * de), axis=1)
+        cond[:, 2, :, :-1] = np.maximum(np.exp(-d2e * inv_s2), floor_c)
+        cond[:, 3, :, 1:] = cond[:, 2, :, :-1]
+    out = cond.astype(np.float32)
+    return out[0] if squeeze_b else out
+
+
+def ref_aniso_depth_rbsor_step(
+    depth: np.ndarray,
+    cond: np.ndarray,
+    z_meas: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
+    *,
+    parity: int = 0,
+    omega: float = 1.65,
+    lambda_data: float = 0.25,
+    env_abs: float = 0.0,
+    env_quad: float = 0.0,
+) -> np.ndarray:
+    """Exact FP64 pure-NumPy reference for one checkerboard Red-Black SOR sweep."""
+    d = np.asarray(depth, dtype=np.float64)
+    squeeze_b = (d.ndim == 2)
+    if squeeze_b:
+        d = d[None, :, :]
+    B, H, W = d.shape
+    c = np.asarray(cond, dtype=np.float64)
+    if c.ndim == 3:
+        c = c[None, :, :, :]
+
+    num = np.zeros((B, H, W), dtype=np.float64)
+    den = np.zeros((B, H, W), dtype=np.float64)
+    fin = np.isfinite(d)
+    safe_d = np.where(fin, d, 0.0)
+    if H > 1:
+        fn = fin[:, :-1, :]
+        cn = np.where(fn, c[:, 0, 1:, :], 0.0)
+        num[:, 1:, :] += cn * safe_d[:, :-1, :]
+        den[:, 1:, :] += cn
+        fs = fin[:, 1:, :]
+        cs = np.where(fs, c[:, 1, :-1, :], 0.0)
+        num[:, :-1, :] += cs * safe_d[:, 1:, :]
+        den[:, :-1, :] += cs
+    if W > 1:
+        fe = fin[:, :, 1:]
+        ce = np.where(fe, c[:, 2, :, :-1], 0.0)
+        num[:, :, :-1] += ce * safe_d[:, :, 1:]
+        den[:, :, :-1] += ce
+        fw = fin[:, :, :-1]
+        cw = np.where(fw, c[:, 3, :, 1:], 0.0)
+        num[:, :, 1:] += cw * safe_d[:, :, :-1]
+        den[:, :, 1:] += cw
+
+    zm = None
+    vm = None
+    z_ok = None
+    if z_meas is not None:
+        zm = np.asarray(z_meas, dtype=np.float64)
+        if zm.ndim == 2:
+            zm = zm[None, :, :]
+        z_ok = np.isfinite(zm) & (zm > 0.0)
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask, dtype=np.float64)
+            if vm.ndim == 2:
+                vm = vm[None, :, :]
+            vm = np.maximum(vm, 0.0)
+        else:
+            vm = np.ones((B, H, W), dtype=np.float64)
+        if float(lambda_data) > 0.0:
+            active_data = z_ok & (vm > 0.0)
+            lam = np.where(active_data, float(lambda_data) * vm, 0.0)
+            safe_zm = np.where(active_data, zm, 0.0)
+            num += lam * safe_zm
+            den += lam
+
+    has_den = den > 1e-12
+    safe_den = np.where(has_den, den, 1.0)
+    d_gs = np.where(has_den, num / safe_den, safe_d)
+    d_new = np.where(has_den, np.where(fin, safe_d + float(omega) * (d_gs - safe_d), d_gs), safe_d)
+
+    if zm is not None and (float(env_abs) > 0.0 or float(env_quad) > 0.0):
+        env_mask = z_ok & (np.ones_like(z_ok) if valid_mask is None else (vm >= 0.5))
+        safe_zm = np.where(env_mask, zm, 0.0)
+        env = np.maximum(float(env_abs) + float(env_quad) * safe_zm * safe_zm, 0.0)
+        clamped = np.clip(d_new, safe_zm - env, safe_zm + env)
+        d_new = np.where(env_mask, clamped, d_new)
+
+    yy, xx = np.indices((H, W))
+    active = (((yy + xx) & 1) == (int(parity) & 1))[None, :, :]
+    out = np.where(active, d_new, d).astype(np.float32)
+    return out[0] if squeeze_b else out
+
+
+def ref_anisotropic_depth_diffuse(
+    depth: np.ndarray,
+    guide: np.ndarray,
+    z_meas: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
+    iters: int = 16,
+    omega: float = 1.65,
+    sigma: float = 0.1,
+    lambda_data: float = 0.25,
+    env_abs: float = 0.0,
+    env_quad: float = 0.0,
+    *,
+    channel_weights: np.ndarray | None = None,
+    min_cond: float = 0.0,
+) -> np.ndarray:
+    """Exact FP64 pure-NumPy reference for `anisotropic_depth_diffuse` (`1` cond + `2 * iters` RB-SOR)."""
+    d = np.asarray(depth, dtype=np.float64)
+    squeeze_b = (d.ndim == 2)
+    if squeeze_b:
+        d = d[None, :, :]
+    B, H, W = d.shape
+    g = np.asarray(guide, dtype=np.float64)
+    if squeeze_b and g.ndim == 2:
+        g = g[None, None, :, :]
+    elif squeeze_b and g.ndim == 3:
+        g = g[None, :, :, :]
+
+    # Compute conductivities in FP64
+    C = g.shape[1]
+    w = (
+        np.asarray(channel_weights, dtype=np.float64).reshape(1, C, 1, 1)
+        if channel_weights is not None
+        else np.ones((1, C, 1, 1), dtype=np.float64)
+    )
+    sigma_safe = max(float(sigma), 1e-12)
+    inv_s2 = 1.0 / (sigma_safe * sigma_safe)
+    floor_c = max(float(min_cond), 0.0)
+    c = np.zeros((B, 4, H, W), dtype=np.float64)
+    if H > 1:
+        dn = g[:, :, 1:, :] - g[:, :, :-1, :]
+        d2n = np.sum(w * (dn * dn), axis=1)
+        c[:, 0, 1:, :] = np.maximum(np.exp(-d2n * inv_s2), floor_c)
+        c[:, 1, :-1, :] = c[:, 0, 1:, :]
+    if W > 1:
+        de = g[:, :, :, :-1] - g[:, :, :, 1:]
+        d2e = np.sum(w * (de * de), axis=1)
+        c[:, 2, :, :-1] = np.maximum(np.exp(-d2e * inv_s2), floor_c)
+        c[:, 3, :, 1:] = c[:, 2, :, :-1]
+
+    zm = None
+    vm = None
+    z_ok = None
+    if z_meas is not None:
+        zm = np.asarray(z_meas, dtype=np.float64)
+        if zm.ndim == 2:
+            zm = zm[None, :, :]
+        z_ok = np.isfinite(zm) & (zm > 0.0)
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask, dtype=np.float64)
+            if vm.ndim == 2:
+                vm = vm[None, :, :]
+            vm = np.maximum(vm, 0.0)
+        else:
+            vm = np.ones((B, H, W), dtype=np.float64)
+
+    yy, xx = np.indices((H, W))
+    mask_p = [(((yy + xx) & 1) == 0)[None, :, :], (((yy + xx) & 1) == 1)[None, :, :]]
+    has_env = (zm is not None) and (float(env_abs) > 0.0 or float(env_quad) > 0.0)
+    if has_env:
+        env_mask = z_ok & (np.ones_like(z_ok) if valid_mask is None else (vm >= 0.5))
+        safe_zm_env = np.where(env_mask, zm, 0.0)
+        env_rad = np.maximum(float(env_abs) + float(env_quad) * safe_zm_env * safe_zm_env, 0.0)
+    else:
+        env_mask = None
+        safe_zm_env = None
+        env_rad = None
+
+    if zm is not None and float(lambda_data) > 0.0:
+        active_data = z_ok & (vm > 0.0)
+        lam_map = np.where(active_data, float(lambda_data) * vm, 0.0)
+        lam_zm_map = lam_map * np.where(active_data, zm, 0.0)
+    else:
+        lam_map = None
+        lam_zm_map = None
+
+    cur = d.copy()
+    for _ in range(max(int(iters), 0)):
+        for p in (0, 1):
+            num = np.zeros((B, H, W), dtype=np.float64)
+            den = np.zeros((B, H, W), dtype=np.float64)
+            fin = np.isfinite(cur)
+            safe_cur = np.where(fin, cur, 0.0)
+            if H > 1:
+                fn = fin[:, :-1, :]
+                cn = np.where(fn, c[:, 0, 1:, :], 0.0)
+                num[:, 1:, :] += cn * safe_cur[:, :-1, :]
+                den[:, 1:, :] += cn
+                fs = fin[:, 1:, :]
+                cs = np.where(fs, c[:, 1, :-1, :], 0.0)
+                num[:, :-1, :] += cs * safe_cur[:, 1:, :]
+                den[:, :-1, :] += cs
+            if W > 1:
+                fe = fin[:, :, 1:]
+                ce = np.where(fe, c[:, 2, :, :-1], 0.0)
+                num[:, :, :-1] += ce * safe_cur[:, :, 1:]
+                den[:, :, :-1] += ce
+                fw = fin[:, :, :-1]
+                cw = np.where(fw, c[:, 3, :, 1:], 0.0)
+                num[:, :, 1:] += cw * safe_cur[:, :, :-1]
+                den[:, :, 1:] += cw
+            if lam_map is not None:
+                num += lam_zm_map
+                den += lam_map
+            has_den = den > 1e-12
+            safe_den = np.where(has_den, den, 1.0)
+            d_gs = np.where(has_den, num / safe_den, safe_cur)
+            d_new = np.where(has_den, np.where(fin, safe_cur + float(omega) * (d_gs - safe_cur), d_gs), safe_cur)
+            if has_env:
+                clamped = np.clip(d_new, safe_zm_env - env_rad, safe_zm_env + env_rad)
+                d_new = np.where(env_mask, clamped, d_new)
+            cur = np.where(mask_p[p], d_new, cur)
+
+    out = cur.astype(np.float32)
+    return out[0] if squeeze_b else out
+
+
+def ref_depth_normals(
+    depth: np.ndarray,
+    fx: float,
+    fy: float | None = None,
+    *,
+    z_min: float = 1e-3,
+) -> np.ndarray:
+    """Exact FP64 pure-NumPy reference for `chrono_ml_depth_normals_f32`."""
+    d = np.asarray(depth, dtype=np.float64)
+    squeeze_b = (d.ndim == 2)
+    if squeeze_b:
+        d = d[None, :, :]
+    B, H, W = d.shape
+    eff_fy = float(fx) if fy is None else float(fy)
+    z_floor = max(float(z_min), 0.0)
+    valid = np.isfinite(d) & (d > z_floor)
+    safe_d = np.where(valid, d, 0.0)
+
+    has_l = np.zeros((B, H, W), dtype=bool)
+    has_r = np.zeros((B, H, W), dtype=bool)
+    zl = np.zeros((B, H, W), dtype=np.float64)
+    zr = np.zeros((B, H, W), dtype=np.float64)
+    if W > 1:
+        has_l[:, :, 1:] = valid[:, :, :-1]
+        has_r[:, :, :-1] = valid[:, :, 1:]
+        zl[:, :, 1:] = safe_d[:, :, :-1]
+        zr[:, :, :-1] = safe_d[:, :, 1:]
+    gx = np.where(
+        has_l & has_r,
+        0.5 * (zr - zl),
+        np.where(has_r, zr - safe_d, np.where(has_l, safe_d - zl, 0.0)),
+    )
+
+    has_u = np.zeros((B, H, W), dtype=bool)
+    has_d = np.zeros((B, H, W), dtype=bool)
+    zu = np.zeros((B, H, W), dtype=np.float64)
+    zd = np.zeros((B, H, W), dtype=np.float64)
+    if H > 1:
+        has_u[:, 1:, :] = valid[:, :-1, :]
+        has_d[:, :-1, :] = valid[:, 1:, :]
+        zu[:, 1:, :] = safe_d[:, :-1, :]
+        zd[:, :-1, :] = safe_d[:, 1:, :]
+    gy = np.where(
+        has_u & has_d,
+        0.5 * (zd - zu),
+        np.where(has_d, zd - safe_d, np.where(has_u, safe_d - zu, 0.0)),
+    )
+
+    safe_z = np.where(valid, d, 1.0)
+    rx = gx * float(fx) / safe_z
+    ry = -gy * eff_fy / safe_z
+    inv_norm = 1.0 / np.sqrt(rx * rx + ry * ry + 1.0)
+    nx = np.where(valid, rx * inv_norm, 0.0)
+    ny = np.where(valid, ry * inv_norm, 0.0)
+    nz = np.where(valid, -inv_norm, -1.0)
+    out = np.stack([nx, ny, nz], axis=1).astype(np.float32)
+    return out[0] if squeeze_b else out

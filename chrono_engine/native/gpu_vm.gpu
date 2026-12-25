@@ -23,18 +23,29 @@
 
 namespace {
 
-constexpr uint32_t CVM_OP_HALT         = 0u;
-constexpr uint32_t CVM_OP_RESIDUAL_ADD = 1u;
-constexpr uint32_t CVM_OP_RMSNORM      = 2u;
-constexpr uint32_t CVM_OP_LAYERNORM    = 3u;
-constexpr uint32_t CVM_OP_BIAS_ACT     = 4u;
-constexpr uint32_t CVM_OP_FWHT64       = 5u;
-constexpr uint32_t CVM_OP_SCALE_ORIENT = 6u;
-constexpr uint32_t CVM_OP_AXPBY        = 7u;
-constexpr uint32_t CVM_OP_VEC_FMA      = 8u;
+constexpr uint32_t CVM_OP_HALT            = 0u;
+constexpr uint32_t CVM_OP_RESIDUAL_ADD    = 1u;
+constexpr uint32_t CVM_OP_RMSNORM         = 2u;
+constexpr uint32_t CVM_OP_LAYERNORM       = 3u;
+constexpr uint32_t CVM_OP_BIAS_ACT        = 4u;
+constexpr uint32_t CVM_OP_FWHT64          = 5u;
+constexpr uint32_t CVM_OP_SCALE_ORIENT    = 6u;
+constexpr uint32_t CVM_OP_AXPBY           = 7u;
+constexpr uint32_t CVM_OP_VEC_FMA         = 8u;
+constexpr uint32_t CVM_OP_LINEAR_SCAN_STEP = 9u;
+constexpr uint32_t CVM_OP_WAVE32_GEMV     = 10u;
 
 constexpr uint32_t CVM_NULL_OFF        = 0xFFFFFFFFu;
 constexpr uint32_t CVM_HOIST_MAX_OPS   = 64u;
+
+GPU_DEVICE uint32_t cvm_subwarp32_ballot(bool pred) {
+#if GPU_BACKEND_HIP && (GPU_WAVE_SIZE == 64)
+    uint64_t m = static_cast<uint64_t>(__ballot(pred));
+    return static_cast<uint32_t>((m >> (threadIdx.x & 32u)) & 0xFFFFFFFFull);
+#else
+    return GPU_WAVE_BALLOT_U32(pred);
+#endif
+}
 
 GPU_DEVICE float cvm_subwarp32_sum(float v) {
     v += GPU_SHFL_XOR(v, 16);
@@ -108,18 +119,44 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_vm_execute_f32(
     const uint32_t wid32 = tid >> 5;
 
     GPU_SHARED float    s_red[9];
+    GPU_SHARED uint32_t s_hdr[2];
     GPU_SHARED uint32_t s_prog[CVM_HOIST_MAX_OPS * 16u];
+    GPU_SHARED float4   s_x4[256];
 
-    // Uniform pre-scan: find active instruction count (up to OP_HALT) and max row count M.
-    uint32_t eff_ops = 0u;
-    uint32_t max_M = 0u;
-    for (uint32_t pc = 0u; pc < num_ops; ++pc) {
-        const uint32_t op = ops_words[pc * 16u];
-        if (op == CVM_OP_HALT) break;
-        const uint32_t om = ops_words[pc * 16u + 2u];
-        if (om > max_M) max_M = om;
-        eff_ops = pc + 1u;
+    // 1-warp (tid < 32) parallel header scan: eliminates 256x redundant global ops_words reads!
+    if (tid < 32u) {
+        uint32_t eff = num_ops;
+        uint32_t l_max_M = 0u;
+        for (uint32_t pc0 = 0u; pc0 < num_ops; pc0 += 32u) {
+            const uint32_t pc = pc0 + lane32;
+            const bool valid = (pc < num_ops);
+            const uint32_t op = valid ? ops_words[pc * 16u] : CVM_OP_HALT;
+            const uint32_t halt_mask = cvm_subwarp32_ballot(!valid || (op == CVM_OP_HALT));
+            if (halt_mask != 0u) {
+                const uint32_t first_halt = static_cast<uint32_t>(GPU_CTZ32(halt_mask));
+                if (lane32 < first_halt) {
+                    const uint32_t om = ops_words[pc * 16u + 2u];
+                    if (om > l_max_M) l_max_M = om;
+                }
+                eff = pc0 + first_halt;
+                break;
+            }
+            const uint32_t om = ops_words[pc * 16u + 2u];
+            if (om > l_max_M) l_max_M = om;
+        }
+        #pragma unroll
+        for (uint32_t mask = 16u; mask >= 1u; mask >>= 1u) {
+            const uint32_t other = GPU_SHFL_XOR(l_max_M, mask);
+            if (other > l_max_M) l_max_M = other;
+        }
+        if (lane32 == 0u) {
+            s_hdr[0] = eff;
+            s_hdr[1] = l_max_M;
+        }
     }
+    GPU_LDS_BARRIER();
+    const uint32_t eff_ops = s_hdr[0];
+    const uint32_t max_M   = s_hdr[1];
     if (eff_ops == 0u || max_M == 0u) {
         if (sync_scratch && blockIdx.x == 0u && tid == 0u) sync_scratch[0] = 0u;
         return;
@@ -456,6 +493,116 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_vm_execute_f32(
                                 pout[col] = GPU_FMAF(pa[col], vb, vc);
                             }
                         }
+                        break;
+                    }
+
+                    case CVM_OP_LINEAR_SCAN_STEP: {
+                        // O(1) stateful linear recurrence step: h_out = a * h_prev + b (optional aux copy)
+                        if (off_a != CVM_NULL_OFF && (off_out != CVM_NULL_OFF || off_aux != CVM_NULL_OFF)) {
+                            const bool a_1d = (flags & 1u) != 0u;
+                            const bool b_1d = (flags & 2u) != 0u;
+                            const float* pa = cvm_ptr_r(arena_base, off_a) + (a_1d ? 0ull : row_off);
+                            const float* pb = (off_b != CVM_NULL_OFF)
+                                ? (cvm_ptr_r(arena_base, off_b) + (b_1d ? 0ull : row_off))
+                                : nullptr;
+                            const float* ph = (off_c != CVM_NULL_OFF)
+                                ? (cvm_ptr_r(arena_base, off_c) + row_off)
+                                : nullptr;
+                            float* pout = (off_out != CVM_NULL_OFF) ? (cvm_ptr_w(arena_base, off_out) + row_off) : nullptr;
+                            float* paux = (off_aux != CVM_NULL_OFF) ? (cvm_ptr_w(arena_base, off_aux) + row_off) : nullptr;
+                            for (uint32_t col = tid; col < op_D; col += 256u) {
+                                const float av = pa[col];
+                                const float bv = pb ? pb[col] : 0.0f;
+                                const float hv = ph ? ph[col] : 0.0f;
+                                const float hn = GPU_FMAF(av, hv, bv);
+                                if (pout) pout[col] = hn;
+                                if (paux) paux[col] = hn;
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_WAVE32_GEMV: {
+                        // Row-local Wave32 GEMV: Y[row, 0..N-1] = act(X[row, 0..K-1] @ W[N, K]^T + bias[N])
+                        // Cross-lane column mapping -> block device fence before and after!
+                        cvm_dev_fence_block();
+                        if (off_a != CVM_NULL_OFF && off_b != CVM_NULL_OFF && off_out != CVM_NULL_OFF && param0 > 0u) {
+                            const uint32_t K = param0;
+                            const uint32_t act_mode = param1;
+                            const float* px = cvm_ptr_r(arena_base, off_a) + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+                            const float* pw = cvm_ptr_r(arena_base, off_b);
+                            const float* pb = (off_c != CVM_NULL_OFF) ? cvm_ptr_r(arena_base, off_c) : nullptr;
+                            float* pout = cvm_ptr_w(arena_base, off_out) + row_off;
+                            const uint32_t k4 = K >> 2;
+                            const bool w_vec4_ok = ((K & 3u) == 0u) && (k4 > 0u)
+                                && ((reinterpret_cast<uint64_t>(pw) & 15ull) == 0ull);
+                            if (K <= 1024u) {
+                                // Stage X[row, 0..K-1] once into 4 KB LDS: guarantees safe in-place
+                                // aliasing (off_a == off_out) and eliminates ceil(N/8)x global X reloads.
+                                float* s_x = reinterpret_cast<float*>(s_x4);
+                                for (uint32_t k = tid; k < K; k += 256u) {
+                                    s_x[k] = px[k];
+                                }
+                                GPU_LDS_BARRIER();
+                                for (uint32_t n = wid32; n < op_D; n += 8u) {
+                                    const float* w_row = pw + static_cast<uint64_t>(n) * static_cast<uint64_t>(K);
+                                    float acc = 0.0f;
+                                    if (w_vec4_ok) {
+                                        const float4* w4 = reinterpret_cast<const float4*>(w_row);
+                                        for (uint32_t i = lane32; i < k4; i += 32u) {
+                                            const float4 xv = s_x4[i];
+                                            const float4 wv = w4[i];
+                                            acc = GPU_FMAF(xv.x, wv.x, acc);
+                                            acc = GPU_FMAF(xv.y, wv.y, acc);
+                                            acc = GPU_FMAF(xv.z, wv.z, acc);
+                                            acc = GPU_FMAF(xv.w, wv.w, acc);
+                                        }
+                                    } else {
+                                        for (uint32_t k = lane32; k < K; k += 32u) {
+                                            acc = GPU_FMAF(s_x[k], w_row[k], acc);
+                                        }
+                                    }
+                                    float val = cvm_subwarp32_sum(acc) + (pb ? pb[n] : 0.0f);
+                                    if (lane32 == 0u) {
+                                        if (act_mode != 0xFFFFFFFFu) {
+                                            val = cvm_apply_act(val, act_mode);
+                                        }
+                                        pout[n] = val;
+                                    }
+                                }
+                            } else {
+                                const bool vec4_ok = w_vec4_ok
+                                    && ((reinterpret_cast<uint64_t>(px) & 15ull) == 0ull);
+                                for (uint32_t n = wid32; n < op_D; n += 8u) {
+                                    const float* w_row = pw + static_cast<uint64_t>(n) * static_cast<uint64_t>(K);
+                                    float acc = 0.0f;
+                                    if (vec4_ok) {
+                                        const float4* x4 = reinterpret_cast<const float4*>(px);
+                                        const float4* w4 = reinterpret_cast<const float4*>(w_row);
+                                        for (uint32_t i = lane32; i < k4; i += 32u) {
+                                            const float4 xv = x4[i];
+                                            const float4 wv = w4[i];
+                                            acc = GPU_FMAF(xv.x, wv.x, acc);
+                                            acc = GPU_FMAF(xv.y, wv.y, acc);
+                                            acc = GPU_FMAF(xv.z, wv.z, acc);
+                                            acc = GPU_FMAF(xv.w, wv.w, acc);
+                                        }
+                                    } else {
+                                        for (uint32_t k = lane32; k < K; k += 32u) {
+                                            acc = GPU_FMAF(px[k], w_row[k], acc);
+                                        }
+                                    }
+                                    float val = cvm_subwarp32_sum(acc) + (pb ? pb[n] : 0.0f);
+                                    if (lane32 == 0u) {
+                                        if (act_mode != 0xFFFFFFFFu) {
+                                            val = cvm_apply_act(val, act_mode);
+                                        }
+                                        pout[n] = val;
+                                    }
+                                }
+                            }
+                        }
+                        cvm_dev_fence_block();
                         break;
                     }
 

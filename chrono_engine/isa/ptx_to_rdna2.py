@@ -305,38 +305,94 @@ def _compute_last_use(insns: list[PtxInsn]) -> dict[str, int]:
     if not loop_max_tail:
         return last_use
 
-    # Sort loops innermost-first so nested loop extensions propagate cleanly outward.
-    loops = sorted(loop_max_tail.items(), key=lambda ht: ht[1] - ht[0])
+    # O(L log L) laminar loop-interval merge (handles both nested & overlapping loops
+    # without any O(N^2*L) fixed-point iteration!).
+    raw_loops = sorted(loop_max_tail.items(), key=lambda ht: ht[0])
+    num_loops = len(raw_loops)
+    heads = [ht[0] for ht in raw_loops]
+    eff_tails = [ht[1] for ht in raw_loops]
+    parent = [-1] * num_loops
+    stack: list[int] = []
+    for li in range(num_loops):
+        h = heads[li]
+        while stack and eff_tails[stack[-1]] < h:
+            popped = stack.pop()
+            if stack and eff_tails[popped] > eff_tails[stack[-1]]:
+                eff_tails[stack[-1]] = eff_tails[popped]
+        if stack:
+            parent[li] = stack[-1]
+        stack.append(li)
+    while len(stack) > 1:
+        popped = stack.pop()
+        if eff_tails[popped] > eff_tails[stack[-1]]:
+            eff_tails[stack[-1]] = eff_tails[popped]
 
-    # Precompute interior forward-branch bypass positions per loop in O(N) total per loop.
-    loop_bypasses: list[set[int]] = []
-    for head, tail in loops:
-        bypassed: set[int] = set()
+    # Root loop id + O(L log L) binary-lifting ancestor table for O(log L) queries.
+    root = [0] * num_loops
+    for li in range(num_loops):
+        p = parent[li]
+        root[li] = li if p == -1 else root[p]
+
+    up: list[list[int]] = [parent]
+    while True:
+        prev = up[-1]
+        nxt = [prev[p] if p != -1 else -1 for p in prev]
+        if all(x == -1 for x in nxt):
+            break
+        up.append(nxt)
+
+    # Single O(N + L) sweep computes innermost enclosing loop for every instruction index.
+    n_insns = len(insns)
+    innermost_loop = [-1] * n_insns
+    active: list[int] = []
+    lp = 0
+    for i in range(n_insns):
+        while active and eff_tails[active[-1]] < i:
+            active.pop()
+        while lp < num_loops and heads[lp] == i:
+            active.append(lp)
+            lp += 1
+        if active:
+            innermost_loop[i] = active[-1]
+
+    # Pairwise-disjoint root loops -> single O(N) total forward-branch bypass sweep!
+    bypassed_in_root: set[int] = set()
+    for li in range(num_loops):
+        if parent[li] != -1:
+            continue
+        h_r = heads[li]
+        t_r = eff_tails[li]
         max_bypass = -1
-        for i in range(head, tail + 1):
+        for i in range(h_r, t_r + 1):
             if i < max_bypass:
-                bypassed.add(i)
+                bypassed_in_root.add(i)
             insn = insns[i]
             if insn.opcode == "bra" and insn.operands:
                 tgt_pos = label_pos.get(insn.operands[0], -1)
-                if i < tgt_pos <= tail and tgt_pos > max_bypass:
+                if i < tgt_pos <= t_r and tgt_pos > max_bypass:
                     max_bypass = tgt_pos
-        loop_bypasses.append(bypassed)
 
-    # Extend loop-carried registers to `loop_tail` (fixed-point handles overlapping loops).
-    changed = True
-    while changed:
-        changed = False
-        for (head, tail), bypassed in zip(loops, loop_bypasses):
-            for tok, lu in last_use.items():
-                if lu < head or lu >= tail:
-                    continue
-                fo = first_occ[tok]
-                if fo > tail:
-                    continue
-                if fo < head or (not first_is_pure_def[tok]) or (fo in bypassed):
-                    last_use[tok] = tail
-                    changed = True
+    # Single-pass O(R log L) register liveness extension (0 fixed-point iterations!).
+    up_depth = len(up)
+    for tok, lu in last_use.items():
+        k_lu = innermost_loop[lu]
+        if k_lu == -1:
+            continue
+        fo = first_occ[tok]
+        if (not first_is_pure_def[tok]) or (fo in bypassed_in_root):
+            new_lu = eff_tails[root[k_lu]]
+            if new_lu > lu:
+                last_use[tok] = new_lu
+            continue
+        if fo < heads[k_lu]:
+            k = k_lu
+            for j in range(up_depth - 1, -1, -1):
+                anc = up[j][k]
+                if anc != -1 and fo < heads[anc]:
+                    k = anc
+            new_lu = eff_tails[k]
+            if new_lu > lu:
+                last_use[tok] = new_lu
 
     return last_use
 
@@ -485,8 +541,8 @@ class _PtxToRdna2Lowerer:
         self._cas_done_sgpr: int | None = None
 
         self._max_vgpr_used = self._next_vgpr
-        self._free_v32: list[int] = []
-        self._free_v64: list[int] = []
+        # 128-bit VGPR free bitmask for strict O(1) aligned 1/2/4-VGPR allocation (0 sorting!).
+        self._free_v_mask: int = 0
         self._deferred_free_v32: list[int] = []
         self._v32_map: dict[str, int] = {}
         self._v64_map: dict[str, int] = {}
@@ -494,6 +550,9 @@ class _PtxToRdna2Lowerer:
         self._pending_vmcnt_regs: set[int] = set()
         self._pending_lgkm_regs: set[int] = set()
         self._pending_lgkm_store = False
+
+    _EVEN2_MASK_128: int = 0x55555555555555555555555555555555
+    _ALIGN4_MASK_128: int = 0x11111111111111111111111111111111
 
     def _alloc_sgpr(self, count: int = 1, align: int = 1) -> int:
         if align > 1:
@@ -512,7 +571,7 @@ class _PtxToRdna2Lowerer:
             if v in self._pending_lgkm_regs or v in self._pending_vmcnt_regs:
                 still_pending.append(v)
             else:
-                self._free_v32.append(v)
+                self._free_v_mask |= (1 << v)
         self._deferred_free_v32 = still_pending
 
     def _recycle_dead_vgprs(self) -> None:
@@ -523,40 +582,44 @@ class _PtxToRdna2Lowerer:
                     if v in self._pending_lgkm_regs or v in self._pending_vmcnt_regs:
                         self._deferred_free_v32.append(v)
                     else:
-                        self._free_v32.append(v)
+                        self._free_v_mask |= (1 << v)
                 vp = self._v64_map.pop(k, None)
                 if vp is not None:
-                    self._free_v64.append(vp)
+                    for dv in (vp, vp + 1):
+                        if dv in self._pending_lgkm_regs or dv in self._pending_vmcnt_regs:
+                            self._deferred_free_v32.append(dv)
+                        else:
+                            self._free_v_mask |= (1 << dv)
             self._exp_cursor += 1
 
     def _alloc_vgpr(self, count: int = 1, align: int = 1) -> int:
         self._recycle_dead_vgprs()
-        if count == 1 and align == 1:
-            if self._free_v32:
-                return self._free_v32.pop()
-        elif count == 2 and align == 2:
-            if self._free_v64:
-                return self._free_v64.pop()
-            if len(self._free_v32) >= 2:
-                free_set = set(self._free_v32)
-                for b in sorted(free_set):
-                    if (b & 1) == 0 and (b + 1) in free_set:
-                        self._free_v32.remove(b)
-                        self._free_v32.remove(b + 1)
-                        return b
-        elif count == 4 and align == 4:
-            if len(self._free_v32) >= 4:
-                free_set = set(self._free_v32)
-                for b in sorted(free_set):
-                    if (b & 3) == 0 and (b + 1) in free_set and (b + 2) in free_set and (b + 3) in free_set:
-                        for off in range(4):
-                            self._free_v32.remove(b + off)
-                        return b
+        m = self._free_v_mask
+        if m:
+            if count == 1 and align == 1:
+                lsb = m & -m
+                self._free_v_mask = m ^ lsb
+                return lsb.bit_length() - 1
+            if count == 2 and align == 2:
+                pairs = m & (m >> 1) & self._EVEN2_MASK_128
+                if pairs:
+                    lsb = pairs & -pairs
+                    b = lsb.bit_length() - 1
+                    self._free_v_mask = m ^ (0b11 << b)
+                    return b
+            elif count == 4 and align == 4:
+                m2 = m & (m >> 1)
+                quads = m2 & (m2 >> 2) & self._ALIGN4_MASK_128
+                if quads:
+                    lsb = quads & -quads
+                    b = lsb.bit_length() - 1
+                    self._free_v_mask = m ^ (0b1111 << b)
+                    return b
         if align > 1:
             aligned = (self._next_vgpr + align - 1) & ~(align - 1)
-            for pad_v in range(self._next_vgpr, aligned):
-                self._free_v32.append(pad_v)
-            self._next_vgpr = aligned
+            if aligned > self._next_vgpr:
+                self._free_v_mask |= ((1 << (aligned - self._next_vgpr)) - 1) << self._next_vgpr
+                self._next_vgpr = aligned
         idx = self._next_vgpr
         self._next_vgpr += count
         if self._next_vgpr > self._max_vgpr_used:

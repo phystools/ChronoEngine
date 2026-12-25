@@ -23,6 +23,7 @@ Zero hard `torch` import at module load time.
 from __future__ import annotations
 
 from . import isa
+from .blas import ChronoBLAS
 from .autotune import (
     GemmTileConfig,
     GpuProfile,
@@ -100,13 +101,14 @@ from .vm import (
     run_vm_program_ref,
 )
 
-__version__ = "0.1.4"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
     "AmdgpuIsaRunner",
     "AsyncLayerPipeline",
     "ChronoArenaSlice",
+    "ChronoBLAS",
     "ChronoDropInShim",
     "ChronoHybridAutogradBridge",
     "ChronoMLOps",

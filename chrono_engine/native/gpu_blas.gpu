@@ -1,0 +1,2708 @@
+// gpu_blas.gpu — ChronoBLAS Silicon-Limit Zero-Spill GEMM & Fused-GEMM Suite
+// License: MITNC-1.0 (https://github.com/phystools/ChronoEngine)
+//
+// Single-source portable NVIDIA CUDA (sm_75..sm_120) + AMD ROCm HIP (gfx1032/1035/1103/gfx942).
+// Exact 1:1 9-kernel ABI mirror in `metal/gpu_blas.metal` (Apple Silicon Metal 3/4).
+//
+// Kernels (9):
+//   1. chrono_blas_skinny_splitk_f32          ("PPPPPUUUUUU")   4,096 B LDS   0 B spill
+//   2. chrono_blas_skinny_splitk_tc_u16       ("PPPPPPPUUUUUU") 4,096 B LDS   0 B spill
+//   3. chrono_blas_splitk_reduce_epilogue_f32 ("PPPPPUUUUUU")       0 B LDS   0 B spill
+//   4. chrono_blas_sgemm_64x64_f32            ("PPPPPUUUUUU")   8,704 B LDS   0 B spill
+//   5. chrono_blas_sgemm_128x64_f32           ("PPPPPUUUUUU")  12,800 B LDS (24,576 B TF32) 0 B spill
+//   6. chrono_blas_hgemm_tc_128x64_u16        ("PPPPPPPUUUUUU") 12,800-24,576 B LDS 0 B spill
+//   7. chrono_blas_fused_swiglu_f32           ("PPPPPPUUUU")    8,960 B LDS   0 B spill
+//   8. chrono_blas_fused_swiglu_tc_u16        ("PPPPPPPUUUU")   8,960-16,384 B LDS 0 B spill
+//   9. chrono_blas_persistent_mlp2_f32        ("PPPPPPPUUUUUU") 20,992 B LDS  0 B spill
+//
+// Unified `flags` bitfield:
+//   bits 0..2  : act_mode (0=gelu, 1=silu, 2=safe_softplus, 3=relu, 4=elu, 7=linear)
+//   bit 3      : trans_a (0 -> A[M, K], 1 -> A[K, M] transposed)
+//   bit 4      : trans_b (0 -> B[K, N], 1 -> B[N, K] transposed / F.linear weight layout)
+//   bit 5      : use_bf16 (0 -> FP16, 1 -> BF16 for u16 TC kernels)
+//   bit 6      : allow_tf32 (1 -> CUDA sm_80+ TF32 Tensor-Core mma.sync.m16n8k8 fast path)
+//   bit 7      : accum_residual (1 -> when res==nullptr && beta!=0, accumulate beta*Y in place)
+//   bits 8..11 : l2_group_m (0 -> default 8)
+//   bits 12..15: MLP2 layer-2 act_mode when bit 15 is set (otherwise linear)
+
+#include "gpu_compat.h"
+
+namespace {
+
+static constexpr uint32_t CBLAS_ACT_MASK        = 0x7u;
+static constexpr uint32_t CBLAS_ACT_LINEAR      = 7u;
+static constexpr uint32_t CBLAS_FLAG_TRANS_A    = (1u << 3);
+static constexpr uint32_t CBLAS_FLAG_TRANS_B    = (1u << 4);
+static constexpr uint32_t CBLAS_FLAG_USE_BF16   = (1u << 5);
+static constexpr uint32_t CBLAS_FLAG_ALLOW_TF32 = (1u << 6);
+static constexpr uint32_t CBLAS_FLAG_ACCUM_RES  = (1u << 7);
+// Host-set epilogue modifiers (skinny_tc + splitk_reduce only; ABI-stable, no extra pointer args):
+//   RES_TC     : the `res`/`res_f32` pointer holds FP16/BF16 (uint16) data instead of FP32.
+//   SCALAR_EPI : host detected a non-16B-aligned bias/res/out (or 8B for TC) slice -> scalar path.
+static constexpr uint32_t CBLAS_FLAG_RES_TC     = (1u << 16);
+static constexpr uint32_t CBLAS_FLAG_SCALAR_EPI = (1u << 17);
+static constexpr uint32_t CBLAS_GROUP_M_SHIFT   = 8u;
+static constexpr uint32_t CBLAS_GROUP_M_MASK    = 0xFu;
+
+#if GPU_BACKEND_HIP && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    #define CBLAS_HAS_RDNA_FDOT2 1
+    typedef _Float16 cblas_f16x2 __attribute__((ext_vector_type(2)));
+    struct alignas(16) cblas_f16x2_4 {
+        cblas_f16x2 v0, v1, v2, v3;
+    };
+    GPU_DEVICE cblas_f16x2 cblas_u32_to_f16x2(uint32_t u) {
+        union { uint32_t i; cblas_f16x2 v; } cvt;
+        cvt.i = u;
+        return cvt.v;
+    }
+#else
+    #define CBLAS_HAS_RDNA_FDOT2 0
+#endif
+
+#if GPU_BACKEND_HIP && defined(__GFX11__)
+    #define CBLAS_HAS_RDNA3_WMMA 1
+    typedef _Float16 cblas_f16x16  __attribute__((ext_vector_type(16)));
+    typedef short    cblas_bf16x16 __attribute__((ext_vector_type(16)));
+    typedef float    cblas_f32x8   __attribute__((ext_vector_type(8)));
+#else
+    #define CBLAS_HAS_RDNA3_WMMA 0
+#endif
+
+GPU_DEVICE float cblas_subwarp32_sum(float v) {
+    v += GPU_SHFL_XOR(v, 16);
+    v += GPU_SHFL_XOR(v, 8);
+    v += GPU_SHFL_XOR(v, 4);
+    v += GPU_SHFL_XOR(v, 2);
+    v += GPU_SHFL_XOR(v, 1);
+    return v;
+}
+
+GPU_DEVICE float cblas_apply_act(float x, uint32_t mode) {
+    if (mode == CBLAS_ACT_LINEAR) return x;
+    if (mode == 0u) return gpu_gelu_tanh_f32(x);
+    if (mode == 1u) return gpu_silu_f32(x);
+    if (mode == 2u) return gpu_safe_softplus_f32(x);
+    if (mode == 3u) return GPU_FMAXF(x, 0.0f);
+    if (mode == 4u) return (x > 0.0f) ? x : (GPU_EXPF(x) - 1.0f);
+    return x;
+}
+
+GPU_DEVICE float cblas_tc_to_f32(uint16_t bits, bool use_bf16) {
+    return use_bf16 ? gpu_bf16_to_f32(bits) : gpu_f16_to_f32(bits);
+}
+
+GPU_DEVICE uint16_t cblas_f32_to_tc(float x, bool use_bf16) {
+    return use_bf16 ? gpu_f32_to_bf16_rne(x) : gpu_f32_to_f16_rne(x);
+}
+
+GPU_DEVICE uint32_t cblas_pack_f32x2_tc(float a, float b, bool use_bf16) {
+    uint16_t h0 = cblas_f32_to_tc(a, use_bf16);
+    uint16_t h1 = cblas_f32_to_tc(b, use_bf16);
+    return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+}
+
+GPU_DEVICE float cblas_dot_u32_pair(uint32_t pa, uint32_t pb, float acc, bool use_bf16) {
+#if CBLAS_HAS_RDNA_FDOT2
+    if (!use_bf16) {
+        return __builtin_amdgcn_fdot2(cblas_u32_to_f16x2(pa), cblas_u32_to_f16x2(pb), acc, false);
+    }
+#endif
+    if (use_bf16) {
+        const float a0 = GPU_BITCAST_F32((pa & 0xFFFFu) << 16);
+        const float a1 = GPU_BITCAST_F32(pa & 0xFFFF0000u);
+        const float b0 = GPU_BITCAST_F32((pb & 0xFFFFu) << 16);
+        const float b1 = GPU_BITCAST_F32(pb & 0xFFFF0000u);
+        acc = GPU_FMAF(a0, b0, acc);
+        acc = GPU_FMAF(a1, b1, acc);
+        return acc;
+    }
+    const float a0 = gpu_f16_to_f32(static_cast<uint16_t>(pa & 0xFFFFu));
+    const float a1 = gpu_f16_to_f32(static_cast<uint16_t>(pa >> 16));
+    const float b0 = gpu_f16_to_f32(static_cast<uint16_t>(pb & 0xFFFFu));
+    const float b1 = gpu_f16_to_f32(static_cast<uint16_t>(pb >> 16));
+    acc = GPU_FMAF(a0, b0, acc);
+    acc = GPU_FMAF(a1, b1, acc);
+    return acc;
+}
+
+// Bijective L2-locality CTA swizzle over (gridDim.x = tiles_n, gridDim.y = tiles_m).
+GPU_DEVICE void cblas_swizzle_tile(uint32_t flags, uint32_t& tile_m, uint32_t& tile_n) {
+    const uint32_t tiles_n = gridDim.x;
+    const uint32_t tiles_m = gridDim.y;
+    uint32_t group_m = (flags >> CBLAS_GROUP_M_SHIFT) & CBLAS_GROUP_M_MASK;
+    if (group_m == 0u) group_m = 8u;
+    if (group_m == 1u || tiles_m <= 1u || tiles_n <= 1u) {
+        tile_m = blockIdx.y;
+        tile_n = blockIdx.x;
+        return;
+    }
+    const uint32_t pid = blockIdx.y * tiles_n + blockIdx.x;
+    const uint32_t tiles_in_group = group_m * tiles_n;
+    const uint32_t group_id = pid / tiles_in_group;
+    const uint32_t first_m = group_id * group_m;
+    const uint32_t rem_m = tiles_m - first_m;
+    const uint32_t cur_gm = (rem_m < group_m) ? rem_m : group_m;
+    const uint32_t in_grp = pid - group_id * tiles_in_group;
+    tile_m = first_m + (in_grp % cur_gm);
+    tile_n = in_grp / cur_gm;
+}
+
+GPU_DEVICE float cblas_load_a_f32(
+    const float* GPU_RESTRICT A, uint32_t gm, uint32_t gk, uint32_t M, uint32_t K, bool trans_a)
+{
+    if (gm >= M || gk >= K) return 0.0f;
+    const uint64_t idx = trans_a
+        ? (static_cast<uint64_t>(gk) * static_cast<uint64_t>(M) + static_cast<uint64_t>(gm))
+        : (static_cast<uint64_t>(gm) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk));
+    return A[idx];
+}
+
+GPU_DEVICE float cblas_load_b_f32(
+    const float* GPU_RESTRICT B, uint32_t gk, uint32_t gn, uint32_t K, uint32_t N, bool trans_b)
+{
+    if (gk >= K || gn >= N) return 0.0f;
+    const uint64_t idx = trans_b
+        ? (static_cast<uint64_t>(gn) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk))
+        : (static_cast<uint64_t>(gk) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn));
+    return B[idx];
+}
+
+GPU_DEVICE uint16_t cblas_load_a_u16(
+    const uint16_t* GPU_RESTRICT A, uint32_t gm, uint32_t gk, uint32_t M, uint32_t K, bool trans_a)
+{
+    if (gm >= M || gk >= K) return 0u;
+    const uint64_t idx = trans_a
+        ? (static_cast<uint64_t>(gk) * static_cast<uint64_t>(M) + static_cast<uint64_t>(gm))
+        : (static_cast<uint64_t>(gm) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk));
+    return A[idx];
+}
+
+GPU_DEVICE uint16_t cblas_load_b_u16(
+    const uint16_t* GPU_RESTRICT B, uint32_t gk, uint32_t gn, uint32_t K, uint32_t N, bool trans_b)
+{
+    if (gk >= K || gn >= N) return 0u;
+    const uint64_t idx = trans_b
+        ? (static_cast<uint64_t>(gn) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk))
+        : (static_cast<uint64_t>(gk) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn));
+    return B[idx];
+}
+
+#if GPU_BACKEND_CUDA
+GPU_DEVICE uint32_t cblas_smem_u32(const void* ptr) {
+    uint64_t addr64;
+    asm volatile("cvta.to.shared.u64 %0, %1;" : "=l"(addr64) : "l"(ptr));
+    return static_cast<uint32_t>(addr64);
+}
+#endif
+
+#if GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+GPU_DEVICE void cblas_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr, uint32_t src_bytes) {
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+GPU_DEVICE void cblas_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+GPU_DEVICE void cblas_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+GPU_DEVICE void cblas_cp_async_wait1() {
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+}
+GPU_DEVICE uint32_t cblas_f32_to_tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+GPU_DEVICE void cblas_mma_m16n8k8_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+GPU_DEVICE void cblas_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr)
+{
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+}
+GPU_DEVICE void cblas_mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+GPU_DEVICE void cblas_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+#endif
+
+#if GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+GPU_DEVICE void cblas_mma_m16n8k8_f16_sm75(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t b0)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0),
+          "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+}
+#endif
+
+} // namespace
+
+// ============================================================================
+// 1. Skinny FP32 Split-K GEMV/GEMM ("PPPPPUUUUUU")
+//    4,096 B LDS (`s_X[8][128]`), 8x weight reuse across M-rows in registers.
+//    - trans_b == 1 (W[N, K]): grid = (ceil(N/8),  ceil(M/8), split_k), block = (256, 1, 1)
+//    - trans_b == 0 (B[K, N]): grid = (ceil(N/32), ceil(M/8), split_k), block = (256, 1, 1)
+//    When split_k == 1: writes fused epilogue directly to out_or_partials[M, N].
+//    When split_k >  1: writes deterministic partials[ks * M * N + m * N + n].
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_skinny_splitk_f32(
+    const float* GPU_RESTRICT X,
+    const float* GPU_RESTRICT W,
+    const float* GPU_RESTRICT bias,
+    const float* GPU_RESTRICT res,
+    float*       GPU_RESTRICT out_or_partials,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane32  = tid & 31u;
+    const uint32_t wid32   = tid >> 5;
+    // Column-major CTA scheduling so M-tiles sharing the same W columns execute together in L2/Infinity Cache!
+    const uint32_t lin_xy  = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t n_blk   = lin_xy / gridDim.y;
+    const uint32_t m_blk   = lin_xy - n_blk * gridDim.y;
+    const uint32_t row0    = m_blk * 8u;
+    if (row0 >= M) return;
+    const uint32_t m_cnt   = (M - row0 < 8u) ? (M - row0) : 8u;
+
+    const uint32_t split_k = gridDim.z;
+    const uint32_t ks_id   = blockIdx.z;
+    const uint32_t k_per   = (((K + split_k - 1u) / split_k) + 15u) & ~15u;
+    const uint32_t k_beg   = ks_id * k_per;
+    const uint32_t k_end   = (k_beg < K) ? ((k_beg + k_per < K) ? (k_beg + k_per) : K) : k_beg;
+
+    const bool trans_a   = (flags & CBLAS_FLAG_TRANS_A) != 0u;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+    GPU_SHARED float s_X[8][128];
+
+    float acc[8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) acc[r] = 0.0f;
+
+    const bool x_vec4 = (!trans_a) && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(X) & 15ull) == 0ull);
+    const uint32_t c4 = lane32 << 2;
+
+    if (trans_b) {
+        // W is [N, K] (PyTorch F.linear / LLM decode): 8 cols/CTA, 128-bit float4 along K
+        const uint32_t gn = n_blk * 8u + wid32;
+        const bool n_ok   = (gn < N);
+        const float* w_row = n_ok ? (W + static_cast<uint64_t>(gn) * static_cast<uint64_t>(K)) : W;
+        const bool w_all_vec4 = ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(W) & 15ull) == 0ull);
+        const bool w_vec4 = n_ok && w_all_vec4;
+
+        // Zero-barrier M=1 fast path (strictly CTA-uniform condition!): X[1, K] is tiny & L1-resident!
+        if (m_cnt == 1u && x_vec4 && w_all_vec4) {
+            if (n_ok) {
+                const float* x_row = X + static_cast<uint64_t>(row0) * static_cast<uint64_t>(K);
+                float a0 = 0.0f;
+                for (uint32_t k0 = k_beg; k0 < k_end; k0 += 128u) {
+                    const uint32_t gk4 = k0 + c4;
+                    if (gk4 + 3u < k_end) {
+                        const float4 xv = *reinterpret_cast<const float4*>(x_row + gk4);
+                        const float4 wv = *reinterpret_cast<const float4*>(w_row + gk4);
+                        a0 = GPU_FMAF(xv.x, wv.x, a0);
+                        a0 = GPU_FMAF(xv.y, wv.y, a0);
+                        a0 = GPU_FMAF(xv.z, wv.z, a0);
+                        a0 = GPU_FMAF(xv.w, wv.w, a0);
+                    }
+                }
+                const float sum = cblas_subwarp32_sum(a0);
+                if (lane32 == 0u) {
+                    const uint64_t idx = static_cast<uint64_t>(row0) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+                    if (split_k == 1u) {
+                        float val = alpha * sum + (bias != nullptr ? bias[gn] : 0.0f);
+                        if (beta != 0.0f) {
+                            if (res != nullptr) val = GPU_FMAF(beta, res[idx], val);
+                            else if (accum_res) val = GPU_FMAF(beta, out_or_partials[idx], val);
+                        }
+                        out_or_partials[idx] = cblas_apply_act(val, act_m);
+                    } else {
+                        const uint64_t slice_off = static_cast<uint64_t>(ks_id) * static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+                        out_or_partials[slice_off + idx] = sum;
+                    }
+                }
+            }
+            return;
+        }
+
+        for (uint32_t k0 = k_beg; k0 < k_end; k0 += 128u) {
+            const uint32_t gk4 = k0 + c4;
+            const bool full_k4 = (gk4 + 3u < k_end);
+            if (wid32 < m_cnt) {
+                const uint32_t gm = row0 + wid32;
+                if (x_vec4 && full_k4) {
+                    const float4 xv = *reinterpret_cast<const float4*>(
+                        X + static_cast<uint64_t>(gm) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk4));
+                    *reinterpret_cast<float4*>(&s_X[wid32][c4]) = xv;
+                } else {
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        const uint32_t gk = gk4 + t;
+                        s_X[wid32][c4 + t] = (gk < k_end) ? cblas_load_a_f32(X, gm, gk, M, K, trans_a) : 0.0f;
+                    }
+                }
+            }
+            GPU_LDS_BARRIER();
+
+            if (n_ok) {
+                float4 wv;
+                if (w_vec4 && full_k4) {
+                    wv = *reinterpret_cast<const float4*>(w_row + gk4);
+                } else {
+                    wv.x = (gk4 + 0u < k_end) ? w_row[gk4 + 0u] : 0.0f;
+                    wv.y = (gk4 + 1u < k_end) ? w_row[gk4 + 1u] : 0.0f;
+                    wv.z = (gk4 + 2u < k_end) ? w_row[gk4 + 2u] : 0.0f;
+                    wv.w = (gk4 + 3u < k_end) ? w_row[gk4 + 3u] : 0.0f;
+                }
+                if (m_cnt == 8u) {
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        const float4 xv = *reinterpret_cast<const float4*>(&s_X[r][c4]);
+                        acc[r] = GPU_FMAF(xv.x, wv.x, acc[r]);
+                        acc[r] = GPU_FMAF(xv.y, wv.y, acc[r]);
+                        acc[r] = GPU_FMAF(xv.z, wv.z, acc[r]);
+                        acc[r] = GPU_FMAF(xv.w, wv.w, acc[r]);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        const float4 xv = *reinterpret_cast<const float4*>(&s_X[r][c4]);
+                        acc[r] = GPU_FMAF(xv.x, wv.x, acc[r]);
+                        acc[r] = GPU_FMAF(xv.y, wv.y, acc[r]);
+                        acc[r] = GPU_FMAF(xv.z, wv.z, acc[r]);
+                        acc[r] = GPU_FMAF(xv.w, wv.w, acc[r]);
+                    }
+                }
+            }
+            GPU_LDS_BARRIER();
+        }
+
+        if (n_ok) {
+            const float b_val = (split_k == 1u && bias != nullptr) ? bias[gn] : 0.0f;
+            const uint64_t slice_off = static_cast<uint64_t>(ks_id) * static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+            for (uint32_t r = 0u; r < m_cnt; ++r) {
+                const float sum = cblas_subwarp32_sum(acc[r]);
+                if (lane32 == 0u) {
+                    const uint64_t idx = static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+                    if (split_k == 1u) {
+                        float val = alpha * sum + b_val;
+                        if (beta != 0.0f) {
+                            if (res != nullptr) val = GPU_FMAF(beta, res[idx], val);
+                            else if (accum_res) val = GPU_FMAF(beta, out_or_partials[idx], val);
+                        }
+                        out_or_partials[idx] = cblas_apply_act(val, act_m);
+                    } else {
+                        out_or_partials[slice_off + idx] = sum;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // trans_b == 0: B is [K, N], 32 cols/CTA coalesced along N, 8 warps split K-tile
+    const uint32_t col0 = n_blk * 32u;
+    const uint32_t gn   = col0 + lane32;
+    const bool n_ok     = (gn < N);
+
+    for (uint32_t k0 = k_beg; k0 < k_end; k0 += 128u) {
+        const uint32_t gk4 = k0 + c4;
+        const bool full_k4 = (gk4 + 3u < k_end);
+        if (wid32 < m_cnt) {
+            const uint32_t gm = row0 + wid32;
+            if (x_vec4 && full_k4) {
+                const float4 xv = *reinterpret_cast<const float4*>(
+                    X + static_cast<uint64_t>(gm) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk4));
+                *reinterpret_cast<float4*>(&s_X[wid32][c4]) = xv;
+            } else {
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t gk = gk4 + t;
+                    s_X[wid32][c4 + t] = (gk < k_end) ? cblas_load_a_f32(X, gm, gk, M, K, trans_a) : 0.0f;
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        if (n_ok) {
+            const uint32_t k_lim = (k_end - k0 < 128u) ? (k_end - k0) : 128u;
+            for (uint32_t kk = wid32; kk < k_lim; kk += 8u) {
+                const float bv = W[static_cast<uint64_t>(k0 + kk) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn)];
+                if (m_cnt == 8u) {
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        acc[r] = GPU_FMAF(s_X[r][kk], bv, acc[r]);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        acc[r] = GPU_FMAF(s_X[r][kk], bv, acc[r]);
+                    }
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    // Reduce 8 warp partials per column in LDS (reuse s_X[wid32][lane32] — 0 extra LDS!)
+    const float b_val = (split_k == 1u && n_ok && bias != nullptr) ? bias[gn] : 0.0f;
+    const uint64_t slice_off = static_cast<uint64_t>(ks_id) * static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        s_X[wid32][lane32] = acc[r];
+        GPU_LDS_BARRIER();
+        if (wid32 == 0u && n_ok) {
+            const float sum = s_X[0][lane32] + s_X[1][lane32] + s_X[2][lane32] + s_X[3][lane32]
+                            + s_X[4][lane32] + s_X[5][lane32] + s_X[6][lane32] + s_X[7][lane32];
+            const uint64_t idx = static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+            if (split_k == 1u) {
+                float val = alpha * sum + b_val;
+                if (beta != 0.0f) {
+                    if (res != nullptr) val = GPU_FMAF(beta, res[idx], val);
+                    else if (accum_res) val = GPU_FMAF(beta, out_or_partials[idx], val);
+                }
+                out_or_partials[idx] = cblas_apply_act(val, act_m);
+            } else {
+                out_or_partials[slice_off + idx] = sum;
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+}
+
+// ============================================================================
+// 2. Skinny FP16/BF16 Split-K GEMV/GEMM ("PPPPPPPUUUUUU")
+//    4,096 B LDS (`s_X_u32[8][128]` = 8 rows x 256 u16 elements), v_dot2c / FP32 FMA.
+//    Accepts X_tc (u16) OR X_f32 (float), outputs out_f32 and/or out_tc.
+//    When split_k > 1: writes FP32 partials to out_f32[ks * M * N + m * N + n].
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_skinny_splitk_tc_u16(
+    const uint16_t* GPU_RESTRICT X_tc,
+    const float*    GPU_RESTRICT X_f32,
+    const uint16_t* GPU_RESTRICT W_tc,
+    const float*    GPU_RESTRICT bias,
+    const float*    GPU_RESTRICT res_f32,
+    float*          GPU_RESTRICT out_f32,
+    uint16_t*       GPU_RESTRICT out_tc,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t lane32  = tid & 31u;
+    const uint32_t wid32   = tid >> 5;
+    // Column-major CTA scheduling so M-tiles sharing the same W columns execute together in L2/Infinity Cache!
+    const uint32_t lin_xy  = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t n_blk   = lin_xy / gridDim.y;
+    const uint32_t m_blk   = lin_xy - n_blk * gridDim.y;
+    const uint32_t row0    = m_blk * 8u;
+    if (row0 >= M) return;
+    const uint32_t m_cnt   = (M - row0 < 8u) ? (M - row0) : 8u;
+
+    const uint32_t split_k = gridDim.z;
+    const uint32_t ks_id   = blockIdx.z;
+    const uint32_t k_per   = (((K + split_k - 1u) / split_k) + 15u) & ~15u;
+    const uint32_t k_beg   = ks_id * k_per;
+    const uint32_t k_end   = (k_beg < K) ? ((k_beg + k_per < K) ? (k_beg + k_per) : K) : k_beg;
+
+    const bool trans_a   = (flags & CBLAS_FLAG_TRANS_A) != 0u;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool use_bf16  = (flags & CBLAS_FLAG_USE_BF16) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const bool res_is_tc = (flags & CBLAS_FLAG_RES_TC) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+    GPU_SHARED uint32_t s_X[8][128]; // 8 rows x 128 pairs (256 u16 elems) = 4,096 B
+
+    float acc[8];
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) acc[r] = 0.0f;
+
+    const uint32_t p4 = lane32 << 2; // 4 packed u32 pairs = 8 u16 elems
+    const bool x_tc_vec8 = (X_tc != nullptr) && (!trans_a) && ((K & 7u) == 0u)
+                         && ((reinterpret_cast<uint64_t>(X_tc) & 15ull) == 0ull);
+
+    auto load_x_tile = [&](uint32_t k0) {
+        if (wid32 < m_cnt) {
+            const uint32_t gm = row0 + wid32;
+            const uint32_t gk8 = k0 + (lane32 << 3);
+            if (x_tc_vec8 && (gk8 + 7u < k_end)) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(
+                    X_tc + static_cast<uint64_t>(gm) * static_cast<uint64_t>(K) + static_cast<uint64_t>(gk8));
+                *reinterpret_cast<uint4*>(&s_X[wid32][p4]) = xv;
+            } else {
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t g0 = gk8 + t * 2u;
+                    const uint32_t g1 = g0 + 1u;
+                    uint32_t packed = 0u;
+                    if (X_tc != nullptr) {
+                        const uint16_t h0 = (g0 < k_end) ? cblas_load_a_u16(X_tc, gm, g0, M, K, trans_a) : 0u;
+                        const uint16_t h1 = (g1 < k_end) ? cblas_load_a_u16(X_tc, gm, g1, M, K, trans_a) : 0u;
+                        packed = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                    } else if (X_f32 != nullptr) {
+                        const float v0 = (g0 < k_end) ? cblas_load_a_f32(X_f32, gm, g0, M, K, trans_a) : 0.0f;
+                        const float v1 = (g1 < k_end) ? cblas_load_a_f32(X_f32, gm, g1, M, K, trans_a) : 0.0f;
+                        packed = cblas_pack_f32x2_tc(v0, v1, use_bf16);
+                    }
+                    s_X[wid32][p4 + t] = packed;
+                }
+            }
+        }
+    };
+
+    if (trans_b) {
+        const uint32_t gn = n_blk * 8u + wid32;
+        const bool n_ok   = (gn < N);
+        const uint16_t* w_row = n_ok ? (W_tc + static_cast<uint64_t>(gn) * static_cast<uint64_t>(K)) : W_tc;
+        const bool w_vec8 = n_ok && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(w_row) & 15ull) == 0ull);
+
+        for (uint32_t k0 = k_beg; k0 < k_end; k0 += 256u) {
+            load_x_tile(k0);
+            GPU_LDS_BARRIER();
+
+            if (n_ok) {
+                const uint32_t gk8 = k0 + (lane32 << 3);
+                uint4 wv;
+                if (w_vec8 && (gk8 + 7u < k_end)) {
+                    wv = *reinterpret_cast<const uint4*>(w_row + gk8);
+                } else {
+                    auto load_pair = [&](uint32_t off) -> uint32_t {
+                        const uint32_t g0 = gk8 + off;
+                        const uint32_t g1 = g0 + 1u;
+                        const uint16_t h0 = (g0 < k_end) ? w_row[g0] : 0u;
+                        const uint16_t h1 = (g1 < k_end) ? w_row[g1] : 0u;
+                        return static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                    };
+                    wv = make_uint4(load_pair(0u), load_pair(2u), load_pair(4u), load_pair(6u));
+                }
+
+                if (!use_bf16) {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(&s_X[r][p4]);
+                        acc[r] = cblas_dot_u32_pair(xv.x, wv.x, acc[r], false);
+                        acc[r] = cblas_dot_u32_pair(xv.y, wv.y, acc[r], false);
+                        acc[r] = cblas_dot_u32_pair(xv.z, wv.z, acc[r], false);
+                        acc[r] = cblas_dot_u32_pair(xv.w, wv.w, acc[r], false);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(&s_X[r][p4]);
+                        acc[r] = cblas_dot_u32_pair(xv.x, wv.x, acc[r], true);
+                        acc[r] = cblas_dot_u32_pair(xv.y, wv.y, acc[r], true);
+                        acc[r] = cblas_dot_u32_pair(xv.z, wv.z, acc[r], true);
+                        acc[r] = cblas_dot_u32_pair(xv.w, wv.w, acc[r], true);
+                    }
+                }
+            }
+            GPU_LDS_BARRIER();
+        }
+
+        if (n_ok) {
+            const float b_val = (split_k == 1u && bias != nullptr) ? bias[gn] : 0.0f;
+            const uint64_t slice_off = static_cast<uint64_t>(ks_id) * static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+            for (uint32_t r = 0u; r < m_cnt; ++r) {
+                const float sum = cblas_subwarp32_sum(acc[r]);
+                if (lane32 == 0u) {
+                    const uint64_t idx = static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+                    if (split_k == 1u) {
+                        float val = alpha * sum + b_val;
+                        if (beta != 0.0f) {
+                            if (res_f32 != nullptr) val = GPU_FMAF(beta, res_is_tc ? cblas_tc_to_f32(reinterpret_cast<const uint16_t*>(res_f32)[idx], use_bf16) : res_f32[idx], val);
+                            else if (accum_res && out_f32 != nullptr) val = GPU_FMAF(beta, out_f32[idx], val);
+                            else if (accum_res && out_tc != nullptr)  val = GPU_FMAF(beta, cblas_tc_to_f32(out_tc[idx], use_bf16), val);
+                        }
+                        val = cblas_apply_act(val, act_m);
+                        if (out_f32 != nullptr) out_f32[idx] = val;
+                        if (out_tc  != nullptr) out_tc[idx]  = cblas_f32_to_tc(val, use_bf16);
+                    } else if (out_f32 != nullptr) {
+                        out_f32[slice_off + idx] = sum;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // trans_b == 0: B_tc[K, N], 32 cols/CTA coalesced along N
+    const uint32_t col0 = n_blk * 32u;
+    const uint32_t gn   = col0 + lane32;
+    const bool n_ok     = (gn < N);
+
+    for (uint32_t k0 = k_beg; k0 < k_end; k0 += 256u) {
+        load_x_tile(k0);
+        GPU_LDS_BARRIER();
+
+        if (n_ok) {
+            const uint32_t k_pairs = ((k_end - k0 < 256u ? (k_end - k0) : 256u) + 1u) >> 1;
+            for (uint32_t kp = wid32; kp < k_pairs; kp += 8u) {
+                const uint32_t gk0 = k0 + (kp << 1);
+                const uint32_t gk1 = gk0 + 1u;
+                const uint16_t b0 = (gk0 < k_end) ? W_tc[static_cast<uint64_t>(gk0) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn)] : 0u;
+                const uint16_t b1 = (gk1 < k_end) ? W_tc[static_cast<uint64_t>(gk1) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn)] : 0u;
+                const uint32_t bp = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                if (!use_bf16) {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        acc[r] = cblas_dot_u32_pair(s_X[r][kp], bp, acc[r], false);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < m_cnt; ++r) {
+                        acc[r] = cblas_dot_u32_pair(s_X[r][kp], bp, acc[r], true);
+                    }
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    float* s_red = reinterpret_cast<float*>(&s_X[0][0]); // 8 x 128 floats = 4,096 B
+    const float b_val = (split_k == 1u && n_ok && bias != nullptr) ? bias[gn] : 0.0f;
+    const uint64_t slice_off = static_cast<uint64_t>(ks_id) * static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+    for (uint32_t r = 0u; r < m_cnt; ++r) {
+        s_red[wid32 * 32u + lane32] = acc[r];
+        GPU_LDS_BARRIER();
+        if (wid32 == 0u && n_ok) {
+            const float sum = s_red[0u * 32u + lane32] + s_red[1u * 32u + lane32]
+                            + s_red[2u * 32u + lane32] + s_red[3u * 32u + lane32]
+                            + s_red[4u * 32u + lane32] + s_red[5u * 32u + lane32]
+                            + s_red[6u * 32u + lane32] + s_red[7u * 32u + lane32];
+            const uint64_t idx = static_cast<uint64_t>(row0 + r) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+            if (split_k == 1u) {
+                float val = alpha * sum + b_val;
+                if (beta != 0.0f) {
+                    if (res_f32 != nullptr) val = GPU_FMAF(beta, res_is_tc ? cblas_tc_to_f32(reinterpret_cast<const uint16_t*>(res_f32)[idx], use_bf16) : res_f32[idx], val);
+                    else if (accum_res && out_f32 != nullptr) val = GPU_FMAF(beta, out_f32[idx], val);
+                    else if (accum_res && out_tc != nullptr)  val = GPU_FMAF(beta, cblas_tc_to_f32(out_tc[idx], use_bf16), val);
+                }
+                val = cblas_apply_act(val, act_m);
+                if (out_f32 != nullptr) out_f32[idx] = val;
+                if (out_tc  != nullptr) out_tc[idx]  = cblas_f32_to_tc(val, use_bf16);
+            } else if (out_f32 != nullptr) {
+                out_f32[slice_off + idx] = sum;
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+}
+
+// ============================================================================
+// 3. Split-K Deterministic Reduction + Fused Epilogue ("PPPPPUUUUUU")
+//    0 B LDS, vectorized float4 path when (N & 3) == 0, scalar fallback otherwise.
+//    Grid: (ceil(total_vec / 256), 1, 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_splitk_reduce_epilogue_f32(
+    const float* GPU_RESTRICT partials,
+    const float* GPU_RESTRICT bias,
+    const float* GPU_RESTRICT res,
+    float*       GPU_RESTRICT out_f32,
+    uint16_t*    GPU_RESTRICT out_tc,
+    uint32_t M,
+    uint32_t N,
+    uint32_t split_k,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || split_k == 0u) return;
+
+    const bool use_bf16  = (flags & CBLAS_FLAG_USE_BF16) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const bool res_is_tc = (flags & CBLAS_FLAG_RES_TC) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+    const uint64_t tid64 = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+    const uint64_t total = static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+
+    // Vector path requires N % 4 == 0 AND host-verified 16B (8B for u16) pointer alignment.
+    // The host computes the identical predicate to size the grid (chrono_blas_host.hpp).
+    if (((N & 3u) == 0u) && ((flags & CBLAS_FLAG_SCALAR_EPI) == 0u)) {
+        const uint64_t total4 = total >> 2;
+        if (tid64 >= total4) return;
+        const uint32_t n4 = N >> 2;
+        const uint32_t col4 = static_cast<uint32_t>(tid64 % static_cast<uint64_t>(n4));
+        const float4* p4 = reinterpret_cast<const float4*>(partials);
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t z = 0u; z < split_k; ++z) {
+            const float4 v = p4[static_cast<uint64_t>(z) * total4 + tid64];
+            s.x += v.x;
+            s.y += v.y;
+            s.z += v.z;
+            s.w += v.w;
+        }
+        s.x *= alpha; s.y *= alpha; s.z *= alpha; s.w *= alpha;
+        if (bias != nullptr) {
+            const float4 bv = reinterpret_cast<const float4*>(bias)[col4];
+            s.x += bv.x; s.y += bv.y; s.z += bv.z; s.w += bv.w;
+        }
+        if (beta != 0.0f) {
+            if (res != nullptr && res_is_tc) {
+                const uint2 r2 = reinterpret_cast<const uint2*>(res)[tid64];
+                s.x = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.x & 0xFFFFu), use_bf16), s.x);
+                s.y = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.x >> 16), use_bf16), s.y);
+                s.z = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.y & 0xFFFFu), use_bf16), s.z);
+                s.w = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.y >> 16), use_bf16), s.w);
+            } else if (res != nullptr) {
+                const float4 rv = reinterpret_cast<const float4*>(res)[tid64];
+                s.x = GPU_FMAF(beta, rv.x, s.x);
+                s.y = GPU_FMAF(beta, rv.y, s.y);
+                s.z = GPU_FMAF(beta, rv.z, s.z);
+                s.w = GPU_FMAF(beta, rv.w, s.w);
+            } else if (accum_res && out_f32 != nullptr) {
+                const float4 rv = reinterpret_cast<const float4*>(out_f32)[tid64];
+                s.x = GPU_FMAF(beta, rv.x, s.x);
+                s.y = GPU_FMAF(beta, rv.y, s.y);
+                s.z = GPU_FMAF(beta, rv.z, s.z);
+                s.w = GPU_FMAF(beta, rv.w, s.w);
+            } else if (accum_res && out_tc != nullptr) {
+                const uint2 r2 = reinterpret_cast<const uint2*>(out_tc)[tid64];
+                s.x = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.x & 0xFFFFu), use_bf16), s.x);
+                s.y = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.x >> 16), use_bf16), s.y);
+                s.z = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.y & 0xFFFFu), use_bf16), s.z);
+                s.w = GPU_FMAF(beta, cblas_tc_to_f32(static_cast<uint16_t>(r2.y >> 16), use_bf16), s.w);
+            }
+        }
+        s.x = cblas_apply_act(s.x, act_m);
+        s.y = cblas_apply_act(s.y, act_m);
+        s.z = cblas_apply_act(s.z, act_m);
+        s.w = cblas_apply_act(s.w, act_m);
+        if (out_f32 != nullptr) {
+            reinterpret_cast<float4*>(out_f32)[tid64] = s;
+        }
+        if (out_tc != nullptr) {
+            const uint2 pk = make_uint2(
+                cblas_pack_f32x2_tc(s.x, s.y, use_bf16),
+                cblas_pack_f32x2_tc(s.z, s.w, use_bf16));
+            reinterpret_cast<uint2*>(out_tc)[tid64] = pk;
+        }
+        return;
+    }
+
+    if (tid64 >= total) return;
+    const uint32_t gn = static_cast<uint32_t>(tid64 % static_cast<uint64_t>(N));
+    float s = 0.0f;
+    for (uint32_t z = 0u; z < split_k; ++z) {
+        s += partials[static_cast<uint64_t>(z) * total + tid64];
+    }
+    float val = alpha * s + (bias != nullptr ? bias[gn] : 0.0f);
+    if (beta != 0.0f) {
+        if (res != nullptr) val = GPU_FMAF(beta, res_is_tc ? cblas_tc_to_f32(reinterpret_cast<const uint16_t*>(res)[tid64], use_bf16) : res[tid64], val);
+        else if (accum_res && out_f32 != nullptr) val = GPU_FMAF(beta, out_f32[tid64], val);
+        else if (accum_res && out_tc != nullptr)  val = GPU_FMAF(beta, cblas_tc_to_f32(out_tc[tid64], use_bf16), val);
+    }
+    val = cblas_apply_act(val, act_m);
+    if (out_f32 != nullptr) out_f32[tid64] = val;
+    if (out_tc  != nullptr) out_tc[tid64]  = cblas_f32_to_tc(val, use_bf16);
+}
+
+// ============================================================================
+// 4. High-Occupancy 64x64x16 FP32 SGEMM ("PPPPPUUUUUU")
+//    4x4 acc (16 VGPRs), 8,704 B LDS, GROUP_M=8 L2 swizzle, float4 global & LDS loads.
+//    Grid: (ceil(N/64), ceil(M/64), 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_sgemm_64x64_f32(
+    const float* GPU_RESTRICT A,
+    const float* GPU_RESTRICT B,
+    const float* GPU_RESTRICT bias,
+    const float* GPU_RESTRICT res,
+    float*       GPU_RESTRICT Y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    cblas_swizzle_tile(flags, tile_m, tile_n);
+    const uint32_t row0 = tile_m * 64u;
+    const uint32_t col0 = tile_n * 64u;
+    if (row0 >= M || col0 >= N) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx  = tid & 15u;
+    const uint32_t ty  = tid >> 4u;
+
+    const bool trans_a   = (flags & CBLAS_FLAG_TRANS_A) != 0u;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+    GPU_SHARED float sA[16][68];
+    GPU_SHARED float sB[16][68];
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+
+    const uint32_t l_k4   = (tid & 3u) << 2;
+    const uint32_t l_mn   = tid >> 2u;
+    const uint32_t l_mn4  = (tid & 15u) << 2;
+    const uint32_t l_k16  = tid >> 4u;
+
+    const bool a_nt_vec4 = (!trans_a) && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(A) & 15ull) == 0ull);
+    const bool a_t_vec4  = trans_a && ((M & 3u) == 0u) && ((reinterpret_cast<uint64_t>(A) & 15ull) == 0ull);
+    const bool b_t_vec4  = trans_b && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(B) & 15ull) == 0ull);
+    const bool b_nt_vec4 = (!trans_b) && ((N & 3u) == 0u) && ((reinterpret_cast<uint64_t>(B) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+        if (a_nt_vec4) {
+            const uint32_t gm = row0 + l_mn;
+            const uint32_t gk = k0 + l_k4;
+            const float4 av = (gm < M && gk < K)
+                ? *reinterpret_cast<const float4*>(A + static_cast<uint64_t>(gm) * K + gk)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sA[l_k4 + 0u][l_mn] = av.x;
+            sA[l_k4 + 1u][l_mn] = av.y;
+            sA[l_k4 + 2u][l_mn] = av.z;
+            sA[l_k4 + 3u][l_mn] = av.w;
+        } else if (a_t_vec4) {
+            const uint32_t gk = k0 + l_k16;
+            const uint32_t gm = row0 + l_mn4;
+            const float4 av = (gk < K && gm < M)
+                ? *reinterpret_cast<const float4*>(A + static_cast<uint64_t>(gk) * M + gm)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<float4*>(&sA[l_k16][l_mn4]) = av;
+        } else {
+            const uint32_t gm = row0 + l_mn;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sA[l_k4 + t][l_mn] = cblas_load_a_f32(A, gm, k0 + l_k4 + t, M, K, trans_a);
+            }
+        }
+
+        if (b_t_vec4) {
+            const uint32_t gn = col0 + l_mn;
+            const uint32_t gk = k0 + l_k4;
+            const float4 bv = (gn < N && gk < K)
+                ? *reinterpret_cast<const float4*>(B + static_cast<uint64_t>(gn) * K + gk)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sB[l_k4 + 0u][l_mn] = bv.x;
+            sB[l_k4 + 1u][l_mn] = bv.y;
+            sB[l_k4 + 2u][l_mn] = bv.z;
+            sB[l_k4 + 3u][l_mn] = bv.w;
+        } else if (b_nt_vec4) {
+            const uint32_t gk = k0 + l_k16;
+            const uint32_t gn = col0 + l_mn4;
+            const float4 bv = (gk < K && gn < N)
+                ? *reinterpret_cast<const float4*>(B + static_cast<uint64_t>(gk) * N + gn)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *reinterpret_cast<float4*>(&sB[l_k16][l_mn4]) = bv;
+        } else {
+            const uint32_t gn = col0 + l_mn;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sB[l_k4 + t][l_mn] = cblas_load_b_f32(B, k0 + l_k4 + t, gn, K, N, trans_b);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&sA[kk][ty * 4u]);
+            const float4 b0 = *reinterpret_cast<const float4*>(&sB[kk][tx * 4u]);
+            const float av[4] = {a0.x, a0.y, a0.z, a0.w};
+            const float bv[4] = {b0.x, b0.y, b0.z, b0.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = GPU_FMAF(av[i], bv[j], acc[i][j]);
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    const uint32_t gn0 = col0 + tx * 4u;
+    float b_vec[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t gn = gn0 + static_cast<uint32_t>(j);
+        b_vec[j] = (bias != nullptr && gn < N) ? bias[gn] : 0.0f;
+    }
+    const bool vec_out = ((N & 3u) == 0u) && (gn0 + 3u < N)
+                      && ((reinterpret_cast<uint64_t>(Y) & 15ull) == 0ull);
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t gm = row0 + ty * 4u + static_cast<uint32_t>(i);
+        if (gm < M) {
+            const uint64_t row_off = static_cast<uint64_t>(gm) * static_cast<uint64_t>(N);
+            if (vec_out && (beta == 0.0f || res == nullptr || ((reinterpret_cast<uint64_t>(res) & 15ull) == 0ull))) {
+                float4 ov = make_float4(
+                    alpha * acc[i][0] + b_vec[0],
+                    alpha * acc[i][1] + b_vec[1],
+                    alpha * acc[i][2] + b_vec[2],
+                    alpha * acc[i][3] + b_vec[3]);
+                if (beta != 0.0f) {
+                    const float4 rv = (res != nullptr)
+                        ? *reinterpret_cast<const float4*>(res + row_off + gn0)
+                        : (accum_res ? *reinterpret_cast<const float4*>(Y + row_off + gn0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+                    ov.x = GPU_FMAF(beta, rv.x, ov.x);
+                    ov.y = GPU_FMAF(beta, rv.y, ov.y);
+                    ov.z = GPU_FMAF(beta, rv.z, ov.z);
+                    ov.w = GPU_FMAF(beta, rv.w, ov.w);
+                }
+                ov.x = cblas_apply_act(ov.x, act_m);
+                ov.y = cblas_apply_act(ov.y, act_m);
+                ov.z = cblas_apply_act(ov.z, act_m);
+                ov.w = cblas_apply_act(ov.w, act_m);
+                *reinterpret_cast<float4*>(Y + row_off + gn0) = ov;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t gn = gn0 + static_cast<uint32_t>(j);
+                    if (gn < N) {
+                        const uint64_t idx = row_off + gn;
+                        float val = alpha * acc[i][j] + b_vec[j];
+                        if (beta != 0.0f) {
+                            if (res != nullptr) val = GPU_FMAF(beta, res[idx], val);
+                            else if (accum_res) val = GPU_FMAF(beta, Y[idx], val);
+                        }
+                        Y[idx] = cblas_apply_act(val, act_m);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Peak-AI 128x64 FP32 / CUDA sm_80+ TF32 Tensor-Core SGEMM ("PPPPPUUUUUU")
+//    - FP32 path: 8x4 acc (32 VGPRs), 12,800 B LDS, GROUP_M=8 L2 swizzle.
+//    - CUDA sm_80+ TF32 path (allow_tf32 bit set): cp.async.cg 2-stage 24,576 B SMEM
+//      + mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32!
+//    Grid: (ceil(N/64), ceil(M/128), 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS_MIN(256, 2) void chrono_blas_sgemm_128x64_f32(
+    const float* GPU_RESTRICT A,
+    const float* GPU_RESTRICT B,
+    const float* GPU_RESTRICT bias,
+    const float* GPU_RESTRICT res,
+    float*       GPU_RESTRICT Y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    cblas_swizzle_tile(flags, tile_m, tile_n);
+    const uint32_t row0 = tile_m * 128u;
+    const uint32_t col0 = tile_n * 64u;
+    if (row0 >= M || col0 >= N) return;
+
+    const uint32_t tid = threadIdx.x;
+    const bool trans_a   = (flags & CBLAS_FLAG_TRANS_A) != 0u;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+#if GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    union Smem128x64 {
+        struct {
+            float sA[16][132];
+            float sB[16][68];
+        } fp32;
+        struct {
+            float sA[2][128][16];
+            float sB[2][64][16];
+        } tf32;
+    };
+    GPU_SHARED Smem128x64 smem;
+
+    if ((flags & CBLAS_FLAG_ALLOW_TF32) != 0u) {
+        // 8 warps arranged 4 (M: 32 rows/warp) x 2 (N: 32 cols/warp)
+        const uint32_t warp_id = tid >> 5u;
+        const uint32_t lane    = tid & 31u;
+        const uint32_t wm      = (warp_id >> 1u) * 32u;
+        const uint32_t wn      = (warp_id & 1u) * 32u;
+        const uint32_t grp     = lane >> 2u;
+        const uint32_t t_in_g  = lane & 3u;
+
+        float d[2][4][4];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) d[mi][ni][c] = 0.0f;
+
+        const bool a_async = (!trans_a) && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(A) & 15ull) == 0ull);
+        const bool b_async = trans_b && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(B) & 15ull) == 0ull);
+
+        const uint32_t l_k4 = (tid & 3u) << 2;
+        const uint32_t l_r  = tid >> 2u; // 0..63
+
+        auto stage_tile = [&](uint32_t buf, uint32_t k0) {
+            // Stage A[128][16] (2x float4 per thread)
+            if (a_async) {
+                #pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t lm = l_r + p * 64u;
+                    const uint32_t gm = row0 + lm;
+                    const uint32_t gk = k0 + l_k4;
+                    const uint32_t nb = (gm < M && gk < K) ? 16u : 0u;
+                    const float* src = (nb > 0u) ? (A + static_cast<uint64_t>(gm) * K + gk) : A;
+                    cblas_cp_async_cg_16(cblas_smem_u32(&smem.tf32.sA[buf][lm][l_k4]), src, nb);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t lm = l_r + p * 64u;
+                    const uint32_t gm = row0 + lm;
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        smem.tf32.sA[buf][lm][l_k4 + t] = cblas_load_a_f32(A, gm, k0 + l_k4 + t, M, K, trans_a);
+                    }
+                }
+            }
+            // Stage B[64][16] (1x float4 per thread)
+            if (b_async) {
+                const uint32_t gn = col0 + l_r;
+                const uint32_t gk = k0 + l_k4;
+                const uint32_t nb = (gn < N && gk < K) ? 16u : 0u;
+                const float* src = (nb > 0u) ? (B + static_cast<uint64_t>(gn) * K + gk) : B;
+                cblas_cp_async_cg_16(cblas_smem_u32(&smem.tf32.sB[buf][l_r][l_k4]), src, nb);
+            } else {
+                const uint32_t gn = col0 + l_r;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    smem.tf32.sB[buf][l_r][l_k4 + t] = cblas_load_b_f32(B, k0 + l_k4 + t, gn, K, N, trans_b);
+                }
+            }
+            if (a_async || b_async) cblas_cp_async_commit();
+        };
+
+        const uint32_t num_k = (K + 15u) >> 4u;
+        stage_tile(0u, 0u);
+        if (a_async || b_async) cblas_cp_async_wait0();
+        GPU_SYNCTHREADS();
+
+        for (uint32_t kt = 0u; kt < num_k; ++kt) {
+            const uint32_t cur = kt & 1u;
+            const uint32_t nxt = cur ^ 1u;
+            if (kt + 1u < num_k) {
+                stage_tile(nxt, (kt + 1u) << 4u);
+            }
+
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 16u; ks += 8u) {
+                uint32_t a_reg[2][4];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const uint32_t r0 = wm + static_cast<uint32_t>(mi) * 16u + grp;
+                    a_reg[mi][0] = cblas_f32_to_tf32(smem.tf32.sA[cur][r0][ks + t_in_g]);
+                    a_reg[mi][1] = cblas_f32_to_tf32(smem.tf32.sA[cur][r0 + 8u][ks + t_in_g]);
+                    a_reg[mi][2] = cblas_f32_to_tf32(smem.tf32.sA[cur][r0][ks + t_in_g + 4u]);
+                    a_reg[mi][3] = cblas_f32_to_tf32(smem.tf32.sA[cur][r0 + 8u][ks + t_in_g + 4u]);
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const uint32_t n0 = wn + static_cast<uint32_t>(ni) * 8u + grp;
+                    const uint32_t b0 = cblas_f32_to_tf32(smem.tf32.sB[cur][n0][ks + t_in_g]);
+                    const uint32_t b1 = cblas_f32_to_tf32(smem.tf32.sB[cur][n0][ks + t_in_g + 4u]);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        cblas_mma_m16n8k8_tf32(
+                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                            a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3], b0, b1);
+                    }
+                }
+            }
+            if (kt + 1u < num_k) {
+                if (a_async || b_async) cblas_cp_async_wait0();
+                GPU_SYNCTHREADS();
+            }
+        }
+
+        // Direct register epilogue for MMA D-fragments
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const uint32_t gm0 = row0 + wm + static_cast<uint32_t>(mi) * 16u + grp;
+            const uint32_t gm1 = gm0 + 8u;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const uint32_t gn0 = col0 + wn + static_cast<uint32_t>(ni) * 8u + t_in_g * 2u;
+                const uint32_t gn1 = gn0 + 1u;
+                const float b0 = (bias != nullptr && gn0 < N) ? bias[gn0] : 0.0f;
+                const float b1 = (bias != nullptr && gn1 < N) ? bias[gn1] : 0.0f;
+                const uint32_t gms[2] = {gm0, gm1};
+                #pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    if (gms[r] < M) {
+                        const uint64_t roff = static_cast<uint64_t>(gms[r]) * N;
+                        if (gn0 < N) {
+                            float v = alpha * d[mi][ni][r * 2 + 0] + b0;
+                            if (beta != 0.0f) {
+                                if (res != nullptr) v = GPU_FMAF(beta, res[roff + gn0], v);
+                                else if (accum_res) v = GPU_FMAF(beta, Y[roff + gn0], v);
+                            }
+                            Y[roff + gn0] = cblas_apply_act(v, act_m);
+                        }
+                        if (gn1 < N) {
+                            float v = alpha * d[mi][ni][r * 2 + 1] + b1;
+                            if (beta != 0.0f) {
+                                if (res != nullptr) v = GPU_FMAF(beta, res[roff + gn1], v);
+                                else if (accum_res) v = GPU_FMAF(beta, Y[roff + gn1], v);
+                            }
+                            Y[roff + gn1] = cblas_apply_act(v, act_m);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    float (&sA)[16][132] = smem.fp32.sA;
+    float (&sB)[16][68]  = smem.fp32.sB;
+#else
+    GPU_SHARED float sA[16][132];
+    GPU_SHARED float sB[16][68];
+#endif
+
+    const uint32_t tx = tid & 15u;
+    const uint32_t ty = tid >> 4u;
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    }
+
+    const uint32_t l_k4  = (tid & 3u) << 2;
+    const uint32_t l_r64 = tid >> 2u;
+    const uint32_t l_n4  = (tid & 15u) << 2;
+    const uint32_t l_k16 = tid >> 4u;
+
+    const bool a_nt_vec4 = (!trans_a) && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(A) & 15ull) == 0ull);
+    const bool b_t_vec4  = trans_b && ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(B) & 15ull) == 0ull);
+    const bool b_nt_vec4 = (!trans_b) && ((N & 3u) == 0u) && ((reinterpret_cast<uint64_t>(B) & 15ull) == 0ull);
+
+    auto fma_step_128x64 = [&](const float4& a0, const float4& a1, const float4& b0) {
+        const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float bv[4] = {b0.x, b0.y, b0.z, b0.w};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = GPU_FMAF(av[i], bv[j], acc[i][j]);
+            }
+        }
+    };
+
+    auto compute_tile_128x64 = [&]() {
+        #pragma unroll 1
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&sA[kk][ty * 8u]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&sA[kk][ty * 8u + 4u]);
+            const float4 b0 = *reinterpret_cast<const float4*>(&sB[kk][tx * 4u]);
+            fma_step_128x64(a0, a1, b0);
+        }
+    };
+
+    if (a_nt_vec4 && (b_t_vec4 || b_nt_vec4)) {
+        // Software-pipelined global float4 prefetch overlapped with 512 FMAs (12,800 B LDS!)
+        const uint32_t gm0 = row0 + l_r64;
+        const uint32_t gm1 = gm0 + 64u;
+        const bool m0_ok = (gm0 < M);
+        const bool m1_ok = (gm1 < M);
+        const uint32_t gn_t  = col0 + l_r64;
+        const bool nt_ok     = (gn_t < N);
+        const uint32_t gn_nt = col0 + l_n4;
+        const bool nnt_ok    = (gn_nt < N);
+
+        auto prefetch_g = [&](uint32_t k_base, float4& pA0, float4& pA1, float4& pB0) {
+            const uint32_t gk = k_base + l_k4;
+            const bool k_ok = (gk < K);
+            pA0 = (m0_ok && k_ok) ? *reinterpret_cast<const float4*>(A + static_cast<uint64_t>(gm0) * K + gk) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            pA1 = (m1_ok && k_ok) ? *reinterpret_cast<const float4*>(A + static_cast<uint64_t>(gm1) * K + gk) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (b_t_vec4) {
+                pB0 = (nt_ok && k_ok) ? *reinterpret_cast<const float4*>(B + static_cast<uint64_t>(gn_t) * K + gk) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            } else {
+                const uint32_t gkb = k_base + l_k16;
+                pB0 = (nnt_ok && gkb < K) ? *reinterpret_cast<const float4*>(B + static_cast<uint64_t>(gkb) * N + gn_nt) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        };
+        auto store_l = [&](const float4& pA0, const float4& pA1, const float4& pB0) {
+            sA[l_k4 + 0u][l_r64]       = pA0.x;
+            sA[l_k4 + 1u][l_r64]       = pA0.y;
+            sA[l_k4 + 2u][l_r64]       = pA0.z;
+            sA[l_k4 + 3u][l_r64]       = pA0.w;
+            sA[l_k4 + 0u][l_r64 + 64u] = pA1.x;
+            sA[l_k4 + 1u][l_r64 + 64u] = pA1.y;
+            sA[l_k4 + 2u][l_r64 + 64u] = pA1.z;
+            sA[l_k4 + 3u][l_r64 + 64u] = pA1.w;
+            if (b_t_vec4) {
+                sB[l_k4 + 0u][l_r64] = pB0.x;
+                sB[l_k4 + 1u][l_r64] = pB0.y;
+                sB[l_k4 + 2u][l_r64] = pB0.z;
+                sB[l_k4 + 3u][l_r64] = pB0.w;
+            } else {
+                *reinterpret_cast<float4*>(&sB[l_k16][l_n4]) = pB0;
+            }
+        };
+
+        float4 pA0, pA1, pB0;
+        prefetch_g(0u, pA0, pA1, pB0);
+        store_l(pA0, pA1, pB0);
+        GPU_LDS_BARRIER();
+        for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+            const uint32_t k_next = k0 + 16u;
+            if (k_next < K) prefetch_g(k_next, pA0, pA1, pB0);
+            compute_tile_128x64();
+            if (k_next < K) {
+                GPU_LDS_BARRIER();
+                store_l(pA0, pA1, pB0);
+                GPU_LDS_BARRIER();
+            }
+        }
+    } else {
+        for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    sA[l_k4 + t][lm] = cblas_load_a_f32(A, gm, k0 + l_k4 + t, M, K, trans_a);
+                }
+            }
+            const uint32_t gn = col0 + l_r64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sB[l_k4 + t][l_r64] = cblas_load_b_f32(B, k0 + l_k4 + t, gn, K, N, trans_b);
+            }
+            GPU_LDS_BARRIER();
+            compute_tile_128x64();
+            GPU_LDS_BARRIER();
+        }
+    }
+
+    const uint32_t gn0 = col0 + tx * 4u;
+    float b_vec[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t gn = gn0 + static_cast<uint32_t>(j);
+        b_vec[j] = (bias != nullptr && gn < N) ? bias[gn] : 0.0f;
+    }
+    const bool vec_out = ((N & 3u) == 0u) && (gn0 + 3u < N)
+                      && ((reinterpret_cast<uint64_t>(Y) & 15ull) == 0ull);
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t gm = row0 + ty * 8u + static_cast<uint32_t>(i);
+        if (gm < M) {
+            const uint64_t roff = static_cast<uint64_t>(gm) * static_cast<uint64_t>(N);
+            if (vec_out && (beta == 0.0f || res == nullptr || ((reinterpret_cast<uint64_t>(res) & 15ull) == 0ull))) {
+                float4 ov = make_float4(
+                    alpha * acc[i][0] + b_vec[0],
+                    alpha * acc[i][1] + b_vec[1],
+                    alpha * acc[i][2] + b_vec[2],
+                    alpha * acc[i][3] + b_vec[3]);
+                if (beta != 0.0f) {
+                    const float4 rv = (res != nullptr)
+                        ? *reinterpret_cast<const float4*>(res + roff + gn0)
+                        : (accum_res ? *reinterpret_cast<const float4*>(Y + roff + gn0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+                    ov.x = GPU_FMAF(beta, rv.x, ov.x);
+                    ov.y = GPU_FMAF(beta, rv.y, ov.y);
+                    ov.z = GPU_FMAF(beta, rv.z, ov.z);
+                    ov.w = GPU_FMAF(beta, rv.w, ov.w);
+                }
+                ov.x = cblas_apply_act(ov.x, act_m);
+                ov.y = cblas_apply_act(ov.y, act_m);
+                ov.z = cblas_apply_act(ov.z, act_m);
+                ov.w = cblas_apply_act(ov.w, act_m);
+                *reinterpret_cast<float4*>(Y + roff + gn0) = ov;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t gn = gn0 + static_cast<uint32_t>(j);
+                    if (gn < N) {
+                        const uint64_t idx = roff + gn;
+                        float val = alpha * acc[i][j] + b_vec[j];
+                        if (beta != 0.0f) {
+                            if (res != nullptr) val = GPU_FMAF(beta, res[idx], val);
+                            else if (accum_res) val = GPU_FMAF(beta, Y[idx], val);
+                        }
+                        Y[idx] = cblas_apply_act(val, act_m);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Hardware Tensor-Core / WMMA / v_dot2c FP16 & BF16 128x64 GEMM ("PPPPPPPUUUUUU")
+//    - CUDA sm_80+: cp.async.cg + 0-conflict XOR SMEM + ldmatrix.x4 + mma.sync.m16n8k16
+//    - CUDA sm_75:  mma.sync.m16n8k8 (FP16) / FP32 FMA (BF16)
+//    - RDNA3 gfx11: __builtin_amdgcn_wmma_f32_16x16x16_{f16,bf16}_w32 (15,360 B LDS)
+//    - RDNA2 gfx10: single-buffered 12,800 B LDS + v_dot2c_f32_f16 (FP16) / FMA (BF16)
+//    Grid: (ceil(N/64), ceil(M/128), 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS_MIN(256, 2) void chrono_blas_hgemm_tc_128x64_u16(
+    const uint16_t* GPU_RESTRICT A_tc,
+    const uint16_t* GPU_RESTRICT B_tc,
+    const float*    GPU_RESTRICT bias,
+    const float*    GPU_RESTRICT res_f32,
+    const uint16_t* GPU_RESTRICT res_tc,
+    float*          GPU_RESTRICT out_f32,
+    uint16_t*       GPU_RESTRICT out_tc,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    float    alpha,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    cblas_swizzle_tile(flags, tile_m, tile_n);
+    const uint32_t row0 = tile_m * 128u;
+    const uint32_t col0 = tile_n * 64u;
+    if (row0 >= M || col0 >= N) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const bool trans_a   = (flags & CBLAS_FLAG_TRANS_A) != 0u;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool use_bf16  = (flags & CBLAS_FLAG_USE_BF16) != 0u;
+    const bool accum_res = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+    const uint32_t act_m = flags & CBLAS_ACT_MASK;
+
+    auto write_epilogue_elem = [&](uint32_t gm, uint32_t gn, float acc_v) {
+        if (gm < M && gn < N) {
+            const uint64_t idx = static_cast<uint64_t>(gm) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+            float v = alpha * acc_v + (bias != nullptr ? bias[gn] : 0.0f);
+            if (beta != 0.0f) {
+                if (res_f32 != nullptr) v = GPU_FMAF(beta, res_f32[idx], v);
+                else if (res_tc != nullptr) v = GPU_FMAF(beta, cblas_tc_to_f32(res_tc[idx], use_bf16), v);
+                else if (accum_res && out_f32 != nullptr) v = GPU_FMAF(beta, out_f32[idx], v);
+                else if (accum_res && out_tc  != nullptr) v = GPU_FMAF(beta, cblas_tc_to_f32(out_tc[idx], use_bf16), v);
+            }
+            v = cblas_apply_act(v, act_m);
+            if (out_f32 != nullptr) out_f32[idx] = v;
+            if (out_tc  != nullptr) out_tc[idx]  = cblas_f32_to_tc(v, use_bf16);
+        }
+    };
+
+#if GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // 24,576 B 2-stage XOR-swizzled SMEM (0 bank conflicts on ldmatrix.x4!)
+    GPU_SHARED uint16_t sA[2][128][32];
+    GPU_SHARED uint16_t sB[2][64][32];
+
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wm      = (warp_id >> 1u) * 32u; // 4 M-warps
+    const uint32_t wn      = (warp_id & 1u) * 32u;  // 2 N-warps
+    const uint32_t grp     = lane >> 2u;
+    const uint32_t t_in_g  = lane & 3u;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) d[mi][ni][c] = 0.0f;
+
+    const bool a_async = (!trans_a) && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(A_tc) & 15ull) == 0ull);
+    const bool b_async = trans_b && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(B_tc) & 15ull) == 0ull);
+    const uint32_t l_c   = tid & 3u;  // chunk 0..3 (8 u16s = 16 B)
+    const uint32_t l_r64 = tid >> 2u; // 0..63
+
+    auto stage_tile = [&](uint32_t buf, uint32_t k0) {
+        if (a_async) {
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                const uint32_t gk = k0 + (l_c << 3u);
+                const uint32_t sc = l_c ^ ((lm >> 1u) & 3u);
+                const uint32_t nb = (gm < M && gk < K) ? 16u : 0u;
+                const uint16_t* src = (nb > 0u) ? (A_tc + static_cast<uint64_t>(gm) * K + gk) : A_tc;
+                cblas_cp_async_cg_16(cblas_smem_u32(&sA[buf][lm][sc << 3u]), src, nb);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                const uint32_t sc = l_c ^ ((lm >> 1u) & 3u);
+                #pragma unroll
+                for (uint32_t t = 0u; t < 8u; ++t) {
+                    sA[buf][lm][(sc << 3u) + t] = cblas_load_a_u16(A_tc, gm, k0 + (l_c << 3u) + t, M, K, trans_a);
+                }
+            }
+        }
+        if (b_async) {
+            const uint32_t gn = col0 + l_r64;
+            const uint32_t gk = k0 + (l_c << 3u);
+            const uint32_t sc = l_c ^ ((l_r64 >> 1u) & 3u);
+            const uint32_t nb = (gn < N && gk < K) ? 16u : 0u;
+            const uint16_t* src = (nb > 0u) ? (B_tc + static_cast<uint64_t>(gn) * K + gk) : B_tc;
+            cblas_cp_async_cg_16(cblas_smem_u32(&sB[buf][l_r64][sc << 3u]), src, nb);
+        } else {
+            const uint32_t gn = col0 + l_r64;
+            const uint32_t sc = l_c ^ ((l_r64 >> 1u) & 3u);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sB[buf][l_r64][(sc << 3u) + t] = cblas_load_b_u16(B_tc, k0 + (l_c << 3u) + t, gn, K, N, trans_b);
+            }
+        }
+        if (a_async || b_async) cblas_cp_async_commit();
+    };
+
+    const uint32_t num_k = (K + 31u) >> 5u;
+    stage_tile(0u, 0u);
+    if (a_async || b_async) cblas_cp_async_wait0();
+    GPU_SYNCTHREADS();
+
+    for (uint32_t kt = 0u; kt < num_k; ++kt) {
+        const uint32_t cur = kt & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        if (kt + 1u < num_k) {
+            stage_tile(nxt, (kt + 1u) << 5u);
+        }
+
+        #pragma unroll
+        for (uint32_t kh = 0u; kh < 2u; ++kh) {
+            const uint32_t c_base = kh << 1u; // 0 or 2 (each chunk = 8 elems)
+            uint32_t a_reg[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const uint32_t lr = wm + static_cast<uint32_t>(mi) * 16u + (lane & 15u);
+                const uint32_t lc = c_base + (lane >> 4u);
+                const uint32_t sc = lc ^ ((lr >> 1u) & 3u);
+                cblas_ldmatrix_x4(
+                    a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                    cblas_smem_u32(&sA[cur][lr][sc << 3u]));
+            }
+            // Load 4 N-tiles of 8 via 2x ldmatrix.x4 (each loads 2 N-tiles x 16 K!)
+            uint32_t b_reg[4][2];
+            #pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const uint32_t ln = wn + static_cast<uint32_t>(np) * 16u + ((lane >> 4u) << 3u) + (lane & 7u);
+                const uint32_t lc = c_base + ((lane >> 3u) & 1u);
+                const uint32_t sc = lc ^ ((ln >> 1u) & 3u);
+                cblas_ldmatrix_x4(
+                    b_reg[np * 2 + 0][0], b_reg[np * 2 + 0][1],
+                    b_reg[np * 2 + 1][0], b_reg[np * 2 + 1][1],
+                    cblas_smem_u32(&sB[cur][ln][sc << 3u]));
+            }
+
+            if (use_bf16) {
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        cblas_mma_m16n8k16_bf16(
+                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                            a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                            b_reg[ni][0], b_reg[ni][1]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        cblas_mma_m16n8k16_f16(
+                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                            a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                            b_reg[ni][0], b_reg[ni][1]);
+                    }
+                }
+            }
+        }
+
+        if (kt + 1u < num_k) {
+            if (a_async || b_async) cblas_cp_async_wait0();
+            GPU_SYNCTHREADS();
+        }
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const uint32_t gm0 = row0 + wm + static_cast<uint32_t>(mi) * 16u + grp;
+        const uint32_t gm1 = gm0 + 8u;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint32_t gn0 = col0 + wn + static_cast<uint32_t>(ni) * 8u + t_in_g * 2u;
+            const uint32_t gn1 = gn0 + 1u;
+            write_epilogue_elem(gm0, gn0, d[mi][ni][0]);
+            write_epilogue_elem(gm0, gn1, d[mi][ni][1]);
+            write_epilogue_elem(gm1, gn0, d[mi][ni][2]);
+            write_epilogue_elem(gm1, gn1, d[mi][ni][3]);
+        }
+    }
+    return;
+
+#elif GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+    // Turing sm_75: FP16 mma.sync.aligned.m16n8k8 (6,144 B SMEM), BF16 FP32 FMA fallback
+    GPU_SHARED uint16_t sA[128][16];
+    GPU_SHARED uint16_t sB[64][16];
+
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wm      = (warp_id >> 1u) * 32u;
+    const uint32_t wn      = (warp_id & 1u) * 32u;
+    const uint32_t grp     = lane >> 2u;
+    const uint32_t t_in_g  = lane & 3u;
+
+    float d[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) d[mi][ni][c] = 0.0f;
+
+    const uint32_t l_k4  = (tid & 3u) << 2u;
+    const uint32_t l_r64 = tid >> 2u;
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const uint32_t lm = l_r64 + p * 64u;
+            const uint32_t gm = row0 + lm;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sA[lm][l_k4 + t] = cblas_load_a_u16(A_tc, gm, k0 + l_k4 + t, M, K, trans_a);
+            }
+        }
+        {
+            const uint32_t gn = col0 + l_r64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sB[l_r64][l_k4 + t] = cblas_load_b_u16(B_tc, k0 + l_k4 + t, gn, K, N, trans_b);
+            }
+        }
+        GPU_SYNCTHREADS();
+
+        if (!use_bf16) {
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 16u; ks += 8u) {
+                const uint32_t kk = ks + t_in_g * 2u;
+                uint32_t a_reg[2][2];
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const uint32_t r0 = wm + static_cast<uint32_t>(mi) * 16u + grp;
+                    a_reg[mi][0] = *reinterpret_cast<const uint32_t*>(&sA[r0][kk]);
+                    a_reg[mi][1] = *reinterpret_cast<const uint32_t*>(&sA[r0 + 8u][kk]);
+                }
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const uint32_t n0 = wn + static_cast<uint32_t>(ni) * 8u + grp;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[n0][kk]);
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        cblas_mma_m16n8k8_f16_sm75(
+                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
+                            a_reg[mi][0], a_reg[mi][1], b0);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const uint32_t r0 = wm + static_cast<uint32_t>(mi) * 16u + grp;
+                const uint32_t r1 = r0 + 8u;
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const uint32_t c0 = wn + static_cast<uint32_t>(ni) * 8u + t_in_g * 2u;
+                    const uint32_t c1 = c0 + 1u;
+                    for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                        const float ar0 = gpu_bf16_to_f32(sA[r0][kk]);
+                        const float ar1 = gpu_bf16_to_f32(sA[r1][kk]);
+                        const float bc0 = gpu_bf16_to_f32(sB[c0][kk]);
+                        const float bc1 = gpu_bf16_to_f32(sB[c1][kk]);
+                        d[mi][ni][0] = GPU_FMAF(ar0, bc0, d[mi][ni][0]);
+                        d[mi][ni][1] = GPU_FMAF(ar0, bc1, d[mi][ni][1]);
+                        d[mi][ni][2] = GPU_FMAF(ar1, bc0, d[mi][ni][2]);
+                        d[mi][ni][3] = GPU_FMAF(ar1, bc1, d[mi][ni][3]);
+                    }
+                }
+            }
+        }
+        GPU_SYNCTHREADS();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const uint32_t gm0 = row0 + wm + static_cast<uint32_t>(mi) * 16u + grp;
+        const uint32_t gm1 = gm0 + 8u;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint32_t gn0 = col0 + wn + static_cast<uint32_t>(ni) * 8u + t_in_g * 2u;
+            const uint32_t gn1 = gn0 + 1u;
+            write_epilogue_elem(gm0, gn0, d[mi][ni][0]);
+            write_epilogue_elem(gm0, gn1, d[mi][ni][1]);
+            write_epilogue_elem(gm1, gn0, d[mi][ni][2]);
+            write_epilogue_elem(gm1, gn1, d[mi][ni][3]);
+        }
+    }
+    return;
+
+#elif CBLAS_HAS_RDNA3_WMMA
+    // AMD RDNA3 (gfx1100/gfx1103) Wave32 Native WMMA 16x16x16 (FP16 & BF16), 15,360 B LDS!
+    GPU_SHARED uint16_t sA[128][40]; // stride 40 = 80B (16B aligned, bank-conflict free!)
+    GPU_SHARED uint16_t sB[64][40];
+
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wm      = (warp_id >> 1u) * 32u; // 4 M-waves (32 rows each)
+    const uint32_t wn      = (warp_id & 1u) * 32u;  // 2 N-waves (32 cols each)
+    const uint32_t lane16  = lane & 15u;
+    const uint32_t half_id = lane >> 4u;
+
+    cblas_f32x8 acc[2][2];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint32_t l_k8  = (tid & 3u) << 3u;
+    const uint32_t l_r64 = tid >> 2u;
+    const bool a_vec8 = (!trans_a) && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(A_tc) & 15ull) == 0ull);
+    const bool b_vec8 = trans_b && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(B_tc) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        if (a_vec8) {
+            const uint32_t gk = k0 + l_k8;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                const uint4 av = (gm < M && gk < K)
+                    ? *reinterpret_cast<const uint4*>(A_tc + static_cast<uint64_t>(gm) * K + gk)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sA[lm][l_k8]) = av;
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 8u; ++t) {
+                    sA[lm][l_k8 + t] = cblas_load_a_u16(A_tc, gm, k0 + l_k8 + t, M, K, trans_a);
+                }
+            }
+        }
+        if (b_vec8) {
+            const uint32_t gn = col0 + l_r64;
+            const uint32_t gk = k0 + l_k8;
+            const uint4 bv = (gn < N && gk < K)
+                ? *reinterpret_cast<const uint4*>(B_tc + static_cast<uint64_t>(gn) * K + gk)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sB[l_r64][l_k8]) = bv;
+        } else {
+            const uint32_t gn = col0 + l_r64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sB[l_r64][l_k8 + t] = cblas_load_b_u16(B_tc, k0 + l_k8 + t, gn, K, N, trans_b);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        if (!use_bf16) {
+            #pragma unroll 1
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                cblas_f16x16 bf[2];
+                #pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const uint16_t* pb = &sB[wn + static_cast<uint32_t>(ni) * 16u + lane16][ks];
+                    union { uint4 u[2]; cblas_f16x16 v; } cvt;
+                    cvt.u[0] = *reinterpret_cast<const uint4*>(pb);
+                    cvt.u[1] = *reinterpret_cast<const uint4*>(pb + 8u);
+                    bf[ni] = cvt.v;
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const uint16_t* pa = &sA[wm + static_cast<uint32_t>(mi) * 16u + lane16][ks];
+                    union { uint4 u[2]; cblas_f16x16 v; } cvt;
+                    cvt.u[0] = *reinterpret_cast<const uint4*>(pa);
+                    cvt.u[1] = *reinterpret_cast<const uint4*>(pa + 8u);
+                    acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cvt.v, bf[0], acc[mi][0]);
+                    acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cvt.v, bf[1], acc[mi][1]);
+                }
+            }
+        } else {
+            #pragma unroll 1
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                cblas_bf16x16 bf[2];
+                #pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const uint16_t* pb = &sB[wn + static_cast<uint32_t>(ni) * 16u + lane16][ks];
+                    union { uint4 u[2]; cblas_bf16x16 v; } cvt;
+                    cvt.u[0] = *reinterpret_cast<const uint4*>(pb);
+                    cvt.u[1] = *reinterpret_cast<const uint4*>(pb + 8u);
+                    bf[ni] = cvt.v;
+                }
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const uint16_t* pa = &sA[wm + static_cast<uint32_t>(mi) * 16u + lane16][ks];
+                    union { uint4 u[2]; cblas_bf16x16 v; } cvt;
+                    cvt.u[0] = *reinterpret_cast<const uint4*>(pa);
+                    cvt.u[1] = *reinterpret_cast<const uint4*>(pa + 8u);
+                    acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(cvt.v, bf[0], acc[mi][0]);
+                    acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(cvt.v, bf[1], acc[mi][1]);
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const uint32_t gn = col0 + wn + static_cast<uint32_t>(ni) * 16u + lane16;
+            #pragma unroll
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                const uint32_t gm = row0 + wm + static_cast<uint32_t>(mi) * 16u + (r * 2u + half_id);
+                write_epilogue_elem(gm, gn, acc[mi][ni][r]);
+            }
+        }
+    }
+    return;
+
+#else
+    // AMD RDNA2 (gfx1032/gfx1035) & Generic:
+    // 2-stage ping-pong LDS (25,600 B <= 32,768 B) + global uint4 prefetch -> 1 barrier per 32-K tile,
+    // low VGPR (<= 84), 0 B spills, and full hardware v_dot2c_f32_f16 throughput!
+    GPU_SHARED uint32_t sA[2][16][132];
+    GPU_SHARED uint32_t sB[2][16][68];
+
+    const uint32_t tx = tid & 15u;
+    const uint32_t ty = tid >> 4u;
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+
+    const uint32_t l_k4  = tid & 3u;
+    const uint32_t l_r64 = tid >> 2u;
+    const uint32_t kk0   = l_k4 << 2u;
+    const uint32_t l_col = tid & 63u;
+    const uint32_t l_kp0 = tid >> 6u;
+
+    const bool a_vec8 = (!trans_a) && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(A_tc) & 15ull) == 0ull);
+    const bool b_vec8 = trans_b && ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(B_tc) & 15ull) == 0ull);
+
+    auto fma_step_tc = [&](const uint4& a0, const uint4& a1, const uint4& b0, bool bf) {
+        const uint32_t av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const uint32_t bv[4] = {b0.x, b0.y, b0.z, b0.w};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = cblas_dot_u32_pair(av[i], bv[j], acc[i][j], bf);
+            }
+        }
+    };
+
+    auto compute_tile_tc = [&](uint32_t bidx) {
+        if (!use_bf16) {
+            #pragma unroll 1
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[bidx][kk][ty * 8u]);
+                const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[bidx][kk][ty * 8u + 4u]);
+                const uint4 b0 = *reinterpret_cast<const uint4*>(&sB[bidx][kk][tx * 4u]);
+                fma_step_tc(a0, a1, b0, false);
+            }
+        } else {
+            #pragma unroll 1
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint4 a0 = *reinterpret_cast<const uint4*>(&sA[bidx][kk][ty * 8u]);
+                const uint4 a1 = *reinterpret_cast<const uint4*>(&sA[bidx][kk][ty * 8u + 4u]);
+                const uint4 b0 = *reinterpret_cast<const uint4*>(&sB[bidx][kk][tx * 4u]);
+                fma_step_tc(a0, a1, b0, true);
+            }
+        }
+    };
+
+    if (a_vec8 && b_vec8) {
+        const uint32_t gm0 = row0 + l_r64;
+        const uint32_t gm1 = gm0 + 64u;
+        const uint32_t gn0 = col0 + l_r64;
+        const bool m0_ok = (gm0 < M), m1_ok = (gm1 < M), n0_ok = (gn0 < N);
+        auto prefetch_tc = [&](uint32_t k_base, uint4& pA0, uint4& pA1, uint4& pB0) {
+            const uint32_t gk = k_base + (l_k4 << 3u);
+            const bool k_ok = (gk < K);
+            pA0 = (k_ok && m0_ok) ? *reinterpret_cast<const uint4*>(A_tc + static_cast<uint64_t>(gm0) * K + gk) : make_uint4(0u, 0u, 0u, 0u);
+            pA1 = (k_ok && m1_ok) ? *reinterpret_cast<const uint4*>(A_tc + static_cast<uint64_t>(gm1) * K + gk) : make_uint4(0u, 0u, 0u, 0u);
+            pB0 = (k_ok && n0_ok) ? *reinterpret_cast<const uint4*>(B_tc + static_cast<uint64_t>(gn0) * K + gk) : make_uint4(0u, 0u, 0u, 0u);
+        };
+        auto store_tc = [&](uint32_t bidx, const uint4& pA0, const uint4& pA1, const uint4& pB0) {
+            sA[bidx][kk0 + 0u][l_r64]       = pA0.x;
+            sA[bidx][kk0 + 1u][l_r64]       = pA0.y;
+            sA[bidx][kk0 + 2u][l_r64]       = pA0.z;
+            sA[bidx][kk0 + 3u][l_r64]       = pA0.w;
+            sA[bidx][kk0 + 0u][l_r64 + 64u] = pA1.x;
+            sA[bidx][kk0 + 1u][l_r64 + 64u] = pA1.y;
+            sA[bidx][kk0 + 2u][l_r64 + 64u] = pA1.z;
+            sA[bidx][kk0 + 3u][l_r64 + 64u] = pA1.w;
+            sB[bidx][kk0 + 0u][l_r64]       = pB0.x;
+            sB[bidx][kk0 + 1u][l_r64]       = pB0.y;
+            sB[bidx][kk0 + 2u][l_r64]       = pB0.z;
+            sB[bidx][kk0 + 3u][l_r64]       = pB0.w;
+        };
+        uint4 pA0, pA1, pB0;
+        prefetch_tc(0u, pA0, pA1, pB0);
+        store_tc(0u, pA0, pA1, pB0);
+        GPU_LDS_BARRIER();
+        uint32_t buf = 0u;
+        for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+            const uint32_t k_next = k0 + 32u;
+            const uint32_t nxt = buf ^ 1u;
+            if (k_next < K) prefetch_tc(k_next, pA0, pA1, pB0);
+            compute_tile_tc(buf);
+            if (k_next < K) {
+                store_tc(nxt, pA0, pA1, pB0);
+                buf = nxt;
+                GPU_LDS_BARRIER();
+            }
+        }
+    } else {
+        for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+            const uint32_t gk_base = k0 + (l_k4 << 3u);
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t lm = l_r64 + p * 64u;
+                const uint32_t gm = row0 + lm;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint16_t h0 = cblas_load_a_u16(A_tc, gm, gk_base + t * 2u,      M, K, trans_a);
+                    const uint16_t h1 = cblas_load_a_u16(A_tc, gm, gk_base + t * 2u + 1u, M, K, trans_a);
+                    sA[0u][kk0 + t][lm] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                }
+            }
+            if (!trans_b) {
+                const uint32_t gn = col0 + l_col;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t kp = l_kp0 + p * 4u;
+                    const uint32_t gk = k0 + (kp << 1u);
+                    const uint16_t h0 = (gk < K && gn < N) ? B_tc[static_cast<uint64_t>(gk) * N + gn] : 0u;
+                    const uint16_t h1 = (gk + 1u < K && gn < N) ? B_tc[static_cast<uint64_t>(gk + 1u) * N + gn] : 0u;
+                    sB[0u][kp][l_col] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                }
+            } else {
+                const uint32_t gn = col0 + l_r64;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint16_t h0 = cblas_load_b_u16(B_tc, gk_base + t * 2u,      gn, K, N, true);
+                    const uint16_t h1 = cblas_load_b_u16(B_tc, gk_base + t * 2u + 1u, gn, K, N, true);
+                    sB[0u][kk0 + t][l_r64] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+                }
+            }
+            GPU_LDS_BARRIER();
+            compute_tile_tc(0u);
+            GPU_LDS_BARRIER();
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t gm = row0 + ty * 8u + static_cast<uint32_t>(i);
+        if (gm < M) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                write_epilogue_elem(gm, col0 + tx * 4u + static_cast<uint32_t>(j), acc[i][j]);
+            }
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// 7. Fused Single-X-Load Dual-Projection SwiGLU FP32 ("PPPPPPUUUU")
+//    Y[M, N] = SiLU(X @ op(W_gate) + b_gate) * (X @ op(W_up) + b_up)
+//    Single sX[16][68] load -> dual 64x32 gate+up (16 acc regs) -> 0 intermediate HBM!
+//    Static LDS: 8,960 B (`sX[16][68] + sWg[16][36] + sWu[16][36]`), ~54 VGPR, 0 B spill.
+//    Grid: (ceil(N/32), ceil(M/64), 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_fused_swiglu_f32(
+    const float* GPU_RESTRICT X,
+    const float* GPU_RESTRICT W_gate,
+    const float* GPU_RESTRICT W_up,
+    const float* GPU_RESTRICT b_gate,
+    const float* GPU_RESTRICT b_up,
+    float*       GPU_RESTRICT Y,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    cblas_swizzle_tile(flags, tile_m, tile_n);
+    const uint32_t row0 = tile_m * 64u;
+    const uint32_t col0 = tile_n * 32u;
+    if (row0 >= M || col0 >= N) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t tx    = tid & 15u; // 16 x 2 = 32 cols
+    const uint32_t ty    = tid >> 4u; // 16 x 4 = 64 rows
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+
+    GPU_SHARED float sX[16][68];  // 4,352 B
+    GPU_SHARED float sWg[16][36]; // 2,304 B
+    GPU_SHARED float sWu[16][36]; // 2,304 B  -> Total = 8,960 B!
+
+    float acc_g[4][2];
+    float acc_u[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc_g[i][0] = 0.0f; acc_g[i][1] = 0.0f;
+        acc_u[i][0] = 0.0f; acc_u[i][1] = 0.0f;
+    }
+
+    const uint32_t l_k4  = (tid & 3u) << 2u;
+    const uint32_t l_m64 = tid >> 2u;
+    const uint32_t w_sel = tid >> 7u;        // 0 -> gate, 1 -> up (128 threads each!)
+    const uint32_t w_tid = tid & 127u;
+    const uint32_t w_n32 = w_tid >> 2u;      // 0..31
+    const uint32_t w_k4  = (w_tid & 3u) << 2u;
+
+    const bool x_vec4  = ((K & 3u) == 0u) && ((reinterpret_cast<uint64_t>(X) & 15ull) == 0ull);
+    const bool wg_vec4 = trans_b && ((K & 3u) == 0u)
+                      && ((reinterpret_cast<uint64_t>(W_gate) & 15ull) == 0ull)
+                      && ((reinterpret_cast<uint64_t>(W_up) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+        // Load X[64, 16] ONCE for both gate & up!
+        if (x_vec4) {
+            const uint32_t gm = row0 + l_m64;
+            const uint32_t gk = k0 + l_k4;
+            const float4 xv = (gm < M && gk < K)
+                ? *reinterpret_cast<const float4*>(X + static_cast<uint64_t>(gm) * K + gk)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sX[l_k4 + 0u][l_m64] = xv.x;
+            sX[l_k4 + 1u][l_m64] = xv.y;
+            sX[l_k4 + 2u][l_m64] = xv.z;
+            sX[l_k4 + 3u][l_m64] = xv.w;
+        } else {
+            const uint32_t gm = row0 + l_m64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sX[l_k4 + t][l_m64] = (gm < M && (k0 + l_k4 + t) < K)
+                    ? X[static_cast<uint64_t>(gm) * K + (k0 + l_k4 + t)] : 0.0f;
+            }
+        }
+
+        // Load W_gate[32, 16] (threads 0..127) & W_up[32, 16] (threads 128..255) in parallel!
+        const float* W_cur = (w_sel == 0u) ? W_gate : W_up;
+        float (*sW_dst)[36] = (w_sel == 0u) ? sWg : sWu;
+        const uint32_t gn = col0 + w_n32;
+        if (wg_vec4) {
+            const uint32_t gk = k0 + w_k4;
+            const float4 wv = (gn < N && gk < K)
+                ? *reinterpret_cast<const float4*>(W_cur + static_cast<uint64_t>(gn) * K + gk)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sW_dst[w_k4 + 0u][w_n32] = wv.x;
+            sW_dst[w_k4 + 1u][w_n32] = wv.y;
+            sW_dst[w_k4 + 2u][w_n32] = wv.z;
+            sW_dst[w_k4 + 3u][w_n32] = wv.w;
+        } else {
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                sW_dst[w_k4 + t][w_n32] = cblas_load_b_f32(W_cur, k0 + w_k4 + t, gn, K, N, trans_b);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&sX[kk][ty * 4u]);
+            const float2 g0 = *reinterpret_cast<const float2*>(&sWg[kk][tx * 2u]);
+            const float2 u0 = *reinterpret_cast<const float2*>(&sWu[kk][tx * 2u]);
+            const float xv[4] = {x0.x, x0.y, x0.z, x0.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc_g[i][0] = GPU_FMAF(xv[i], g0.x, acc_g[i][0]);
+                acc_g[i][1] = GPU_FMAF(xv[i], g0.y, acc_g[i][1]);
+                acc_u[i][0] = GPU_FMAF(xv[i], u0.x, acc_u[i][0]);
+                acc_u[i][1] = GPU_FMAF(xv[i], u0.y, acc_u[i][1]);
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    const uint32_t gn0 = col0 + tx * 2u;
+    const uint32_t gn1 = gn0 + 1u;
+    const float bg0 = (b_gate != nullptr && gn0 < N) ? b_gate[gn0] : 0.0f;
+    const float bg1 = (b_gate != nullptr && gn1 < N) ? b_gate[gn1] : 0.0f;
+    const float bu0 = (b_up   != nullptr && gn0 < N) ? b_up[gn0]   : 0.0f;
+    const float bu1 = (b_up   != nullptr && gn1 < N) ? b_up[gn1]   : 0.0f;
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t gm = row0 + ty * 4u + static_cast<uint32_t>(i);
+        if (gm < M) {
+            const uint64_t roff = static_cast<uint64_t>(gm) * static_cast<uint64_t>(N);
+            if (gn0 < N) {
+                Y[roff + gn0] = gpu_silu_f32(acc_g[i][0] + bg0) * (acc_u[i][0] + bu0);
+            }
+            if (gn1 < N) {
+                Y[roff + gn1] = gpu_silu_f32(acc_g[i][1] + bg1) * (acc_u[i][1] + bu1);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Fused Single-X-Load Dual-Projection SwiGLU FP16/BF16 TC ("PPPPPPPUUUU")
+//    - CUDA sm_80+: XOR SMEM + ldmatrix.x4 + mma.sync.m16n8k16 (FP16 & BF16)
+//    - RDNA3 gfx11: Wave32 WMMA 16x16x16 (FP16 & BF16)
+//    - RDNA2 gfx10 / sm_75: 8,960 B LDS + v_dot2c_f32_f16 (FP16) / FMA (BF16)
+//    Grid: (ceil(N/32), ceil(M/64), 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS_MIN(256, 2) void chrono_blas_fused_swiglu_tc_u16(
+    const uint16_t* GPU_RESTRICT X_tc,
+    const uint16_t* GPU_RESTRICT W_gate_tc,
+    const uint16_t* GPU_RESTRICT W_up_tc,
+    const float*    GPU_RESTRICT b_gate,
+    const float*    GPU_RESTRICT b_up,
+    float*          GPU_RESTRICT Y_f32,
+    uint16_t*       GPU_RESTRICT Y_tc,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t flags)
+{
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint32_t tile_m = 0u, tile_n = 0u;
+    cblas_swizzle_tile(flags, tile_m, tile_n);
+    const uint32_t row0 = tile_m * 64u;
+    const uint32_t col0 = tile_n * 32u;
+    if (row0 >= M || col0 >= N) return;
+
+    const uint32_t tid   = threadIdx.x;
+    const bool trans_b   = (flags & CBLAS_FLAG_TRANS_B) != 0u;
+    const bool use_bf16  = (flags & CBLAS_FLAG_USE_BF16) != 0u;
+
+    auto write_swiglu_elem = [&](uint32_t gm, uint32_t gn, float g_acc, float u_acc) {
+        if (gm < M && gn < N) {
+            const float g = g_acc + (b_gate != nullptr ? b_gate[gn] : 0.0f);
+            const float u = u_acc + (b_up   != nullptr ? b_up[gn]   : 0.0f);
+            const float y = gpu_silu_f32(g) * u;
+            const uint64_t idx = static_cast<uint64_t>(gm) * static_cast<uint64_t>(N) + static_cast<uint64_t>(gn);
+            if (Y_f32 != nullptr) Y_f32[idx] = y;
+            if (Y_tc  != nullptr) Y_tc[idx]  = cblas_f32_to_tc(y, use_bf16);
+        }
+    };
+
+#if GPU_BACKEND_CUDA && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // 16,384 B 2-stage XOR-swizzled SMEM + ldmatrix.x4 + mma.sync.m16n8k16
+    GPU_SHARED uint16_t sX[2][64][32];  // 8,192 B
+    GPU_SHARED uint16_t sWg[2][32][32]; // 4,096 B
+    GPU_SHARED uint16_t sWu[2][32][32]; // 4,096 B -> Total = 16,384 B
+
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wm      = (warp_id >> 1u) * 16u; // 4 M-warps (16 rows each = 64)
+    const uint32_t wn      = (warp_id & 1u) * 16u;  // 2 N-warps (16 cols each = 32)
+    const uint32_t grp     = lane >> 2u;
+    const uint32_t t_in_g  = lane & 3u;
+
+    float dg[2][4];
+    float du[2][4];
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) { dg[ni][c] = 0.0f; du[ni][c] = 0.0f; }
+
+    const uint32_t l_c   = tid & 3u;
+    const uint32_t l_r64 = tid >> 2u;
+    const uint32_t w_sel = tid >> 7u;
+    const uint32_t w_tid = tid & 127u;
+    const uint32_t w_n32 = w_tid >> 2u;
+    const uint32_t w_c   = w_tid & 3u;
+
+    const bool x_async = ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(X_tc) & 15ull) == 0ull);
+    const bool w_async = trans_b && ((K & 7u) == 0u)
+                      && ((reinterpret_cast<uint64_t>(W_gate_tc) & 15ull) == 0ull)
+                      && ((reinterpret_cast<uint64_t>(W_up_tc) & 15ull) == 0ull);
+
+    auto stage_tile = [&](uint32_t buf, uint32_t k0) {
+        const uint32_t sc_x = l_c ^ ((l_r64 >> 1u) & 3u);
+        if (x_async) {
+            const uint32_t gm = row0 + l_r64;
+            const uint32_t gk = k0 + (l_c << 3u);
+            const uint32_t nb = (gm < M && gk < K) ? 16u : 0u;
+            const uint16_t* src = (nb > 0u) ? (X_tc + static_cast<uint64_t>(gm) * K + gk) : X_tc;
+            cblas_cp_async_cg_16(cblas_smem_u32(&sX[buf][l_r64][sc_x << 3u]), src, nb);
+        } else {
+            const uint32_t gm = row0 + l_r64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sX[buf][l_r64][(sc_x << 3u) + t] = cblas_load_a_u16(X_tc, gm, k0 + (l_c << 3u) + t, M, K, false);
+            }
+        }
+
+        const uint16_t* W_cur = (w_sel == 0u) ? W_gate_tc : W_up_tc;
+        uint16_t (*sW_dst)[32] = (w_sel == 0u) ? sWg[buf] : sWu[buf];
+        const uint32_t sc_w = w_c ^ ((w_n32 >> 1u) & 3u);
+        const uint32_t gn   = col0 + w_n32;
+        if (w_async) {
+            const uint32_t gk = k0 + (w_c << 3u);
+            const uint32_t nb = (gn < N && gk < K) ? 16u : 0u;
+            const uint16_t* src = (nb > 0u) ? (W_cur + static_cast<uint64_t>(gn) * K + gk) : W_cur;
+            cblas_cp_async_cg_16(cblas_smem_u32(&sW_dst[w_n32][sc_w << 3u]), src, nb);
+        } else {
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sW_dst[w_n32][(sc_w << 3u) + t] = cblas_load_b_u16(W_cur, k0 + (w_c << 3u) + t, gn, K, N, trans_b);
+            }
+        }
+        if (x_async || w_async) cblas_cp_async_commit();
+    };
+
+    const uint32_t num_k = (K + 31u) >> 5u;
+    stage_tile(0u, 0u);
+    if (x_async || w_async) cblas_cp_async_wait0();
+    GPU_SYNCTHREADS();
+
+    for (uint32_t kt = 0u; kt < num_k; ++kt) {
+        const uint32_t cur = kt & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        if (kt + 1u < num_k) stage_tile(nxt, (kt + 1u) << 5u);
+
+        #pragma unroll
+        for (uint32_t kh = 0u; kh < 2u; ++kh) {
+            const uint32_t c_base = kh << 1u;
+            uint32_t a0, a1, a2, a3;
+            {
+                const uint32_t lr = wm + (lane & 15u);
+                const uint32_t lc = c_base + (lane >> 4u);
+                const uint32_t sc = lc ^ ((lr >> 1u) & 3u);
+                cblas_ldmatrix_x4(a0, a1, a2, a3, cblas_smem_u32(&sX[cur][lr][sc << 3u]));
+            }
+            const uint32_t ln = wn + ((lane >> 4u) << 3u) + (lane & 7u);
+            const uint32_t lc = c_base + ((lane >> 3u) & 1u);
+            const uint32_t sc = lc ^ ((ln >> 1u) & 3u);
+            uint32_t bg00, bg01, bg10, bg11;
+            uint32_t bu00, bu01, bu10, bu11;
+            cblas_ldmatrix_x4(bg00, bg01, bg10, bg11, cblas_smem_u32(&sWg[cur][ln][sc << 3u]));
+            cblas_ldmatrix_x4(bu00, bu01, bu10, bu11, cblas_smem_u32(&sWu[cur][ln][sc << 3u]));
+            if (use_bf16) {
+                cblas_mma_m16n8k16_bf16(dg[0][0], dg[0][1], dg[0][2], dg[0][3], a0, a1, a2, a3, bg00, bg01);
+                cblas_mma_m16n8k16_bf16(dg[1][0], dg[1][1], dg[1][2], dg[1][3], a0, a1, a2, a3, bg10, bg11);
+                cblas_mma_m16n8k16_bf16(du[0][0], du[0][1], du[0][2], du[0][3], a0, a1, a2, a3, bu00, bu01);
+                cblas_mma_m16n8k16_bf16(du[1][0], du[1][1], du[1][2], du[1][3], a0, a1, a2, a3, bu10, bu11);
+            } else {
+                cblas_mma_m16n8k16_f16(dg[0][0], dg[0][1], dg[0][2], dg[0][3], a0, a1, a2, a3, bg00, bg01);
+                cblas_mma_m16n8k16_f16(dg[1][0], dg[1][1], dg[1][2], dg[1][3], a0, a1, a2, a3, bg10, bg11);
+                cblas_mma_m16n8k16_f16(du[0][0], du[0][1], du[0][2], du[0][3], a0, a1, a2, a3, bu00, bu01);
+                cblas_mma_m16n8k16_f16(du[1][0], du[1][1], du[1][2], du[1][3], a0, a1, a2, a3, bu10, bu11);
+            }
+        }
+        if (kt + 1u < num_k) {
+            if (x_async || w_async) cblas_cp_async_wait0();
+            GPU_SYNCTHREADS();
+        }
+    }
+
+    const uint32_t gm0 = row0 + wm + grp;
+    const uint32_t gm1 = gm0 + 8u;
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const uint32_t gn0 = col0 + wn + static_cast<uint32_t>(ni) * 8u + t_in_g * 2u;
+        const uint32_t gn1 = gn0 + 1u;
+        write_swiglu_elem(gm0, gn0, dg[ni][0], du[ni][0]);
+        write_swiglu_elem(gm0, gn1, dg[ni][1], du[ni][1]);
+        write_swiglu_elem(gm1, gn0, dg[ni][2], du[ni][2]);
+        write_swiglu_elem(gm1, gn1, dg[ni][3], du[ni][3]);
+    }
+    return;
+
+#elif CBLAS_HAS_RDNA3_WMMA
+    // AMD RDNA3 Wave32 WMMA 16x16x16 dual SwiGLU (10,240 B LDS, 16 acc VGPRs!)
+    GPU_SHARED uint16_t sX[64][40];  // 5,120 B
+    GPU_SHARED uint16_t sWg[32][40]; // 2,560 B
+    GPU_SHARED uint16_t sWu[32][40]; // 2,560 B
+
+    const uint32_t warp_id = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t wm      = (warp_id >> 1u) * 16u;
+    const uint32_t wn      = (warp_id & 1u) * 16u;
+    const uint32_t lane16  = lane & 15u;
+    const uint32_t half_id = lane >> 4u;
+
+    cblas_f32x8 acc_g = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    cblas_f32x8 acc_u = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint32_t l_k8  = (tid & 3u) << 3u;
+    const uint32_t l_r64 = tid >> 2u;
+    const uint32_t w_sel = tid >> 7u;
+    const uint32_t w_tid = tid & 127u;
+    const uint32_t w_n32 = w_tid >> 2u;
+    const uint32_t w_k8  = (w_tid & 3u) << 3u;
+
+    const bool x_vec8 = ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(X_tc) & 15ull) == 0ull);
+    const bool w_vec8 = trans_b && ((K & 7u) == 0u)
+                     && ((reinterpret_cast<uint64_t>(W_gate_tc) & 15ull) == 0ull)
+                     && ((reinterpret_cast<uint64_t>(W_up_tc) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        if (x_vec8) {
+            const uint32_t gm = row0 + l_r64;
+            const uint32_t gk = k0 + l_k8;
+            const uint4 xv = (gm < M && gk < K)
+                ? *reinterpret_cast<const uint4*>(X_tc + static_cast<uint64_t>(gm) * K + gk)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sX[l_r64][l_k8]) = xv;
+        } else {
+            const uint32_t gm = row0 + l_r64;
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sX[l_r64][l_k8 + t] = cblas_load_a_u16(X_tc, gm, k0 + l_k8 + t, M, K, false);
+            }
+        }
+        const uint16_t* W_cur = (w_sel == 0u) ? W_gate_tc : W_up_tc;
+        uint16_t (*sW_dst)[40] = (w_sel == 0u) ? sWg : sWu;
+        const uint32_t gn = col0 + w_n32;
+        if (w_vec8) {
+            const uint32_t gk = k0 + w_k8;
+            const uint4 wv = (gn < N && gk < K)
+                ? *reinterpret_cast<const uint4*>(W_cur + static_cast<uint64_t>(gn) * K + gk)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sW_dst[w_n32][w_k8]) = wv;
+        } else {
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                sW_dst[w_n32][w_k8 + t] = cblas_load_b_u16(W_cur, k0 + w_k8 + t, gn, K, N, trans_b);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        if (!use_bf16) {
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                union { uint4 u[2]; cblas_f16x16 v; } xa, wg, wu;
+                const uint16_t* px = &sX[wm + lane16][ks];
+                const uint16_t* pg = &sWg[wn + lane16][ks];
+                const uint16_t* pu = &sWu[wn + lane16][ks];
+                xa.u[0] = *reinterpret_cast<const uint4*>(px); xa.u[1] = *reinterpret_cast<const uint4*>(px + 8u);
+                wg.u[0] = *reinterpret_cast<const uint4*>(pg); wg.u[1] = *reinterpret_cast<const uint4*>(pg + 8u);
+                wu.u[0] = *reinterpret_cast<const uint4*>(pu); wu.u[1] = *reinterpret_cast<const uint4*>(pu + 8u);
+                acc_g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xa.v, wg.v, acc_g);
+                acc_u = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xa.v, wu.v, acc_u);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+                union { uint4 u[2]; cblas_bf16x16 v; } xa, wg, wu;
+                const uint16_t* px = &sX[wm + lane16][ks];
+                const uint16_t* pg = &sWg[wn + lane16][ks];
+                const uint16_t* pu = &sWu[wn + lane16][ks];
+                xa.u[0] = *reinterpret_cast<const uint4*>(px); xa.u[1] = *reinterpret_cast<const uint4*>(px + 8u);
+                wg.u[0] = *reinterpret_cast<const uint4*>(pg); wg.u[1] = *reinterpret_cast<const uint4*>(pg + 8u);
+                wu.u[0] = *reinterpret_cast<const uint4*>(pu); wu.u[1] = *reinterpret_cast<const uint4*>(pu + 8u);
+                acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa.v, wg.v, acc_g);
+                acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xa.v, wu.v, acc_u);
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    const uint32_t gn = col0 + wn + lane16;
+    #pragma unroll
+    for (uint32_t r = 0u; r < 8u; ++r) {
+        const uint32_t gm = row0 + wm + (r * 2u + half_id);
+        write_swiglu_elem(gm, gn, acc_g[r], acc_u[r]);
+    }
+    return;
+
+#else
+    // AMD RDNA2 (gfx1032/gfx1035), sm_75, Generic: 8,960 B LDS + v_dot2c_f32_f16 / BF16 FMA!
+    GPU_SHARED uint32_t sX[16][68];  // 4,352 B (64 rows x 32 u16 elems)
+    GPU_SHARED uint32_t sWg[16][36]; // 2,304 B
+    GPU_SHARED uint32_t sWu[16][36]; // 2,304 B -> Total = 8,960 B
+
+    const uint32_t tx = tid & 15u;
+    const uint32_t ty = tid >> 4u;
+
+    float acc_g[4][2];
+    float acc_u[4][2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        acc_g[i][0] = 0.0f; acc_g[i][1] = 0.0f;
+        acc_u[i][0] = 0.0f; acc_u[i][1] = 0.0f;
+    }
+
+    const uint32_t l_k4  = tid & 3u;
+    const uint32_t l_m64 = tid >> 2u;
+    const uint32_t kk0   = l_k4 << 2u;
+    const uint32_t w_sel = tid >> 7u;
+    const uint32_t w_tid = tid & 127u;
+    const uint32_t w_n32 = w_tid >> 2u;
+    const uint32_t w_k4  = w_tid & 3u;
+    const uint32_t w_kk0 = w_k4 << 2u;
+
+    const bool x_vec8 = ((K & 7u) == 0u) && ((reinterpret_cast<uint64_t>(X_tc) & 15ull) == 0ull);
+    const bool w_vec8 = trans_b && ((K & 7u) == 0u)
+                     && ((reinterpret_cast<uint64_t>(W_gate_tc) & 15ull) == 0ull)
+                     && ((reinterpret_cast<uint64_t>(W_up_tc) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        if (x_vec8) {
+            const uint32_t gm = row0 + l_m64;
+            const uint32_t gk = k0 + (l_k4 << 3u);
+            const uint4 xv = (gm < M && gk < K)
+                ? *reinterpret_cast<const uint4*>(X_tc + static_cast<uint64_t>(gm) * K + gk)
+                : make_uint4(0u, 0u, 0u, 0u);
+            sX[kk0 + 0u][l_m64] = xv.x;
+            sX[kk0 + 1u][l_m64] = xv.y;
+            sX[kk0 + 2u][l_m64] = xv.z;
+            sX[kk0 + 3u][l_m64] = xv.w;
+        } else {
+            const uint32_t gm = row0 + l_m64;
+            const uint32_t gk_base = k0 + (l_k4 << 3u);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const uint16_t h0 = cblas_load_a_u16(X_tc, gm, gk_base + t * 2u,      M, K, false);
+                const uint16_t h1 = cblas_load_a_u16(X_tc, gm, gk_base + t * 2u + 1u, M, K, false);
+                sX[kk0 + t][l_m64] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            }
+        }
+
+        const uint16_t* W_cur = (w_sel == 0u) ? W_gate_tc : W_up_tc;
+        uint32_t (*sW_dst)[36] = (w_sel == 0u) ? sWg : sWu;
+        const uint32_t gn = col0 + w_n32;
+        if (w_vec8) {
+            const uint32_t gk = k0 + (w_k4 << 3u);
+            const uint4 wv = (gn < N && gk < K)
+                ? *reinterpret_cast<const uint4*>(W_cur + static_cast<uint64_t>(gn) * K + gk)
+                : make_uint4(0u, 0u, 0u, 0u);
+            sW_dst[w_kk0 + 0u][w_n32] = wv.x;
+            sW_dst[w_kk0 + 1u][w_n32] = wv.y;
+            sW_dst[w_kk0 + 2u][w_n32] = wv.z;
+            sW_dst[w_kk0 + 3u][w_n32] = wv.w;
+        } else {
+            const uint32_t gk_base = k0 + (w_k4 << 3u);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const uint16_t h0 = cblas_load_b_u16(W_cur, gk_base + t * 2u,      gn, K, N, trans_b);
+                const uint16_t h1 = cblas_load_b_u16(W_cur, gk_base + t * 2u + 1u, gn, K, N, trans_b);
+                sW_dst[w_kk0 + t][w_n32] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        if (!use_bf16) {
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint4 x0 = *reinterpret_cast<const uint4*>(&sX[kk][ty * 4u]);
+                const uint2 g0 = *reinterpret_cast<const uint2*>(&sWg[kk][tx * 2u]);
+                const uint2 u0 = *reinterpret_cast<const uint2*>(&sWu[kk][tx * 2u]);
+                const uint32_t xv[4] = {x0.x, x0.y, x0.z, x0.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc_g[i][0] = cblas_dot_u32_pair(xv[i], g0.x, acc_g[i][0], false);
+                    acc_g[i][1] = cblas_dot_u32_pair(xv[i], g0.y, acc_g[i][1], false);
+                    acc_u[i][0] = cblas_dot_u32_pair(xv[i], u0.x, acc_u[i][0], false);
+                    acc_u[i][1] = cblas_dot_u32_pair(xv[i], u0.y, acc_u[i][1], false);
+                }
+            }
+        } else {
+            #pragma unroll 1
+            for (uint32_t kk = 0u; kk < 16u; ++kk) {
+                const uint4 x0 = *reinterpret_cast<const uint4*>(&sX[kk][ty * 4u]);
+                const uint2 g0 = *reinterpret_cast<const uint2*>(&sWg[kk][tx * 2u]);
+                const uint2 u0 = *reinterpret_cast<const uint2*>(&sWu[kk][tx * 2u]);
+                const uint32_t xv[4] = {x0.x, x0.y, x0.z, x0.w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    acc_g[i][0] = cblas_dot_u32_pair(xv[i], g0.x, acc_g[i][0], true);
+                    acc_g[i][1] = cblas_dot_u32_pair(xv[i], g0.y, acc_g[i][1], true);
+                    acc_u[i][0] = cblas_dot_u32_pair(xv[i], u0.x, acc_u[i][0], true);
+                    acc_u[i][1] = cblas_dot_u32_pair(xv[i], u0.y, acc_u[i][1], true);
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t gm = row0 + ty * 4u + static_cast<uint32_t>(i);
+        if (gm < M) {
+            write_swiglu_elem(gm, col0 + tx * 2u + 0u, acc_g[i][0], acc_u[i][0]);
+            write_swiglu_elem(gm, col0 + tx * 2u + 1u, acc_g[i][1], acc_u[i][1]);
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// 9. Persistent Zero-HBM 2-Layer Robotics MLP ("PPPPPPPUUUUUU")
+//    H[BM, D_hid] = act1(X[BM, D_in] @ W1[D_hid, D_in]^T + b1) -> resident in LDS!
+//    Y[BM, D_out] = act2(H @ W2[D_out, D_hid]^T + b2 + beta * res)
+//    BM = 16, D_hid <= 256 FP32 in s_main[16][260] (16,640 B, aliased w/ s_W1 in L1)
+//    + s_aux[16][68] (4,352 B) = 20,992 B static LDS (<= 25,088 B & <= 32 KB Metal!).
+//    0 B mid-layer HBM I/O! Grid: (ceil(M / 16), 1, 1), Block: (256, 1, 1)
+// ============================================================================
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_blas_persistent_mlp2_f32(
+    const float* GPU_RESTRICT X,
+    const float* GPU_RESTRICT W1,
+    const float* GPU_RESTRICT b1,
+    const float* GPU_RESTRICT W2,
+    const float* GPU_RESTRICT b2,
+    const float* GPU_RESTRICT res,
+    float*       GPU_RESTRICT Y,
+    uint32_t M,
+    uint32_t D_in,
+    uint32_t D_hid,
+    uint32_t D_out,
+    float    beta,
+    uint32_t flags)
+{
+    if (M == 0u || D_in == 0u || D_hid == 0u || D_hid > 256u || D_out == 0u) return;
+
+    const uint32_t row0 = blockIdx.x * 16u;
+    if (row0 >= M) return;
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t act1     = flags & CBLAS_ACT_MASK;
+    const uint32_t act2     = (flags & (1u << 15)) ? ((flags >> 12) & CBLAS_ACT_MASK) : CBLAS_ACT_LINEAR;
+    const bool accum_res    = (flags & CBLAS_FLAG_ACCUM_RES) != 0u;
+
+    // 16,640 B main buffer: holds s_W1[16][260] during Layer 1, then s_H[16][260] during Layer 2!
+    //  4,352 B aux  buffer: holds s_X[16][20]   during Layer 1, then s_W2[16][68] during Layer 2!
+    // Total static LDS = 20,992 B (<= 25,088 B, <= 32,768 B Metal ceiling!)
+    GPU_SHARED float s_main[16][260];
+    GPU_SHARED float s_aux[16][68];
+
+    // ---- Layer 1: single pass over X[16, D_in] & W1[D_hid, D_in], 256 threads = 4(M) x 64(H) ----
+    const uint32_t ty1 = tid >> 6u; // 0..3 -> 4 rows each = 16 rows
+    const uint32_t tx1 = tid & 63u; // 0..63 -> 4 cols each = 256 hidden neurons
+
+    float acc1[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc1[i][j] = 0.0f;
+
+    const uint32_t lx_m = tid >> 4u; // 0..15
+    const uint32_t lx_k = tid & 15u; // 0..15
+    const uint32_t lw_k4 = (tid & 3u) << 2u;
+    const uint32_t lw_h0 = tid >> 2u; // 0..63 (4 strips of 64 = 256)
+    const bool w1_vec4 = ((D_in & 3u) == 0u) && ((reinterpret_cast<uint64_t>(W1) & 15ull) == 0ull);
+
+    for (uint32_t k0 = 0u; k0 < D_in; k0 += 16u) {
+        // Load s_X[16][16] into s_aux[k][m] (1 float/thread, coalesced along K!)
+        const uint32_t gm_x = row0 + lx_m;
+        const uint32_t gk_x = k0 + lx_k;
+        s_aux[lx_k][lx_m] = (gm_x < M && gk_x < D_in)
+            ? X[static_cast<uint64_t>(gm_x) * D_in + gk_x] : 0.0f;
+
+        // Load s_W1[16][D_hid] into s_main[k][h] (up to 4 float4s/thread, coalesced along D_in!)
+        const uint32_t gk_w = k0 + lw_k4;
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            const uint32_t lh = lw_h0 + p * 64u;
+            if (lh < D_hid) {
+                if (w1_vec4 && (gk_w + 3u < D_in)) {
+                    const float4 wv = *reinterpret_cast<const float4*>(
+                        W1 + static_cast<uint64_t>(lh) * D_in + gk_w);
+                    s_main[lw_k4 + 0u][lh] = wv.x;
+                    s_main[lw_k4 + 1u][lh] = wv.y;
+                    s_main[lw_k4 + 2u][lh] = wv.z;
+                    s_main[lw_k4 + 3u][lh] = wv.w;
+                } else {
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        const uint32_t gk = gk_w + t;
+                        s_main[lw_k4 + t][lh] = (gk < D_in)
+                            ? W1[static_cast<uint64_t>(lh) * D_in + gk] : 0.0f;
+                    }
+                }
+            } else {
+                s_main[lw_k4 + 0u][lh] = 0.0f;
+                s_main[lw_k4 + 1u][lh] = 0.0f;
+                s_main[lw_k4 + 2u][lh] = 0.0f;
+                s_main[lw_k4 + 3u][lh] = 0.0f;
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            const float4 xv = *reinterpret_cast<const float4*>(&s_aux[kk][ty1 * 4u]);
+            const float4 wv = *reinterpret_cast<const float4*>(&s_main[kk][tx1 * 4u]);
+            const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
+            const float wa[4] = {wv.x, wv.y, wv.z, wv.w};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc1[i][j] = GPU_FMAF(xa[i], wa[j], acc1[i][j]);
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    // Write Layer-1 activated hidden states directly into LDS s_main[m][h] (0 B HBM traffic!)
+    float b1_v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t h = tx1 * 4u + static_cast<uint32_t>(j);
+        b1_v[j] = (b1 != nullptr && h < D_hid) ? b1[h] : 0.0f;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lm = ty1 * 4u + static_cast<uint32_t>(i);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t h = tx1 * 4u + static_cast<uint32_t>(j);
+            s_main[lm][h] = (h < D_hid) ? cblas_apply_act(acc1[i][j] + b1_v[j], act1) : 0.0f;
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    // ---- Layer 2: s_H[16][D_hid] @ W2[D_out, D_hid]^T + b2 + beta*res -> Y[16, D_out] ----
+    const uint32_t ty2   = tid >> 5u; // 0..7  -> 2 rows each = 16 rows
+    const uint32_t tx2   = tid & 31u; // 0..31 -> 2 cols each = 64 cols per chunk
+    const uint32_t l2_k4 = (tid & 3u) << 2u;
+    const uint32_t l2_n  = tid >> 2u; // 0..63
+    const bool w2_vec4   = ((D_hid & 3u) == 0u) && ((reinterpret_cast<uint64_t>(W2) & 15ull) == 0ull);
+
+    for (uint32_t n0 = 0u; n0 < D_out; n0 += 64u) {
+        float acc2[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+        for (uint32_t h0 = 0u; h0 < D_hid; h0 += 16u) {
+            const uint32_t gn_w = n0 + l2_n;
+            const uint32_t gh_w = h0 + l2_k4;
+            if (w2_vec4 && gn_w < D_out && (gh_w + 3u < D_hid)) {
+                const float4 wv = *reinterpret_cast<const float4*>(
+                    W2 + static_cast<uint64_t>(gn_w) * D_hid + gh_w);
+                s_aux[l2_k4 + 0u][l2_n] = wv.x;
+                s_aux[l2_k4 + 1u][l2_n] = wv.y;
+                s_aux[l2_k4 + 2u][l2_n] = wv.z;
+                s_aux[l2_k4 + 3u][l2_n] = wv.w;
+            } else {
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t gh = gh_w + t;
+                    s_aux[l2_k4 + t][l2_n] = (gn_w < D_out && gh < D_hid)
+                        ? W2[static_cast<uint64_t>(gn_w) * D_hid + gh] : 0.0f;
+                }
+            }
+            GPU_LDS_BARRIER();
+
+            #pragma unroll
+            for (uint32_t hh = 0u; hh < 16u; ++hh) {
+                const float h0v = s_main[ty2 * 2u + 0u][h0 + hh];
+                const float h1v = s_main[ty2 * 2u + 1u][h0 + hh];
+                const float2 wv = *reinterpret_cast<const float2*>(&s_aux[hh][tx2 * 2u]);
+                acc2[0][0] = GPU_FMAF(h0v, wv.x, acc2[0][0]);
+                acc2[0][1] = GPU_FMAF(h0v, wv.y, acc2[0][1]);
+                acc2[1][0] = GPU_FMAF(h1v, wv.x, acc2[1][0]);
+                acc2[1][1] = GPU_FMAF(h1v, wv.y, acc2[1][1]);
+            }
+            GPU_LDS_BARRIER();
+        }
+
+        const uint32_t gn0 = n0 + tx2 * 2u;
+        const uint32_t gn1 = gn0 + 1u;
+        const float b20 = (b2 != nullptr && gn0 < D_out) ? b2[gn0] : 0.0f;
+        const float b21 = (b2 != nullptr && gn1 < D_out) ? b2[gn1] : 0.0f;
+
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t gm = row0 + ty2 * 2u + static_cast<uint32_t>(i);
+            if (gm < M) {
+                const uint64_t roff = static_cast<uint64_t>(gm) * static_cast<uint64_t>(D_out);
+                if (gn0 < D_out) {
+                    float v = acc2[i][0] + b20;
+                    if (beta != 0.0f) {
+                        if (res != nullptr) v = GPU_FMAF(beta, res[roff + gn0], v);
+                        else if (accum_res) v = GPU_FMAF(beta, Y[roff + gn0], v);
+                    }
+                    Y[roff + gn0] = cblas_apply_act(v, act2);
+                }
+                if (gn1 < D_out) {
+                    float v = acc2[i][1] + b21;
+                    if (beta != 0.0f) {
+                        if (res != nullptr) v = GPU_FMAF(beta, res[roff + gn1], v);
+                        else if (accum_res) v = GPU_FMAF(beta, Y[roff + gn1], v);
+                    }
+                    Y[roff + gn1] = cblas_apply_act(v, act2);
+                }
+            }
+        }
+    }
+}

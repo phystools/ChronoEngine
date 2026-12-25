@@ -40,3 +40,4 @@ HS_EXPORT int ceng_probe_device_profile(
 
 #include "chrono_ml_host.hpp"
 #include "chrono_vm_host.hpp"
+#include "chrono_blas_host.hpp"

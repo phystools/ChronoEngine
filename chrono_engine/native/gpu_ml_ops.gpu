@@ -46,10 +46,10 @@ GPU_DEVICE float cml_block_reduce_sum_256(float v, float* smem) {
         tot += GPU_SHFL_XOR(tot, 4);
         tot += GPU_SHFL_XOR(tot, 2);
         tot += GPU_SHFL_XOR(tot, 1);
-        if (lane32 == 0u) smem[0] = tot;
+        if (lane32 == 0u) smem[8] = tot;
     }
     GPU_SYNCTHREADS();
-    return smem[0];
+    return smem[8];
 }
 
 GPU_DEVICE float cml_apply_act(float x, uint32_t mode) {
@@ -124,7 +124,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_rmsnorm_f32(
     if (row >= M) return;
     const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
 
-    GPU_SHARED float smem[8];
+    GPU_SHARED float smem[9];
 
     if (D <= 1024u) {
         float reg[4];
@@ -235,7 +235,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_residual_layernorm_f32(
     if (row >= M) return;
     const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(D);
 
-    GPU_SHARED float smem[8];
+    GPU_SHARED float smem[9];
 
     if (D <= 1024u) {
         float reg[4];
@@ -429,7 +429,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_fused_dwconv1d_ln_f32(
     const uint64_t seq_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(T) * static_cast<uint64_t>(C);
     const uint64_t out_base = seq_base + static_cast<uint64_t>(t) * static_cast<uint64_t>(C);
 
-    GPU_SHARED float smem[8];
+    GPU_SHARED float smem[9];
 
     if (C <= 1024u) {
         float reg[4];
@@ -510,6 +510,9 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_fused_dwconv1d_ln_f32(
 // ----------------------------------------------------------------------------
 // 6. Single-Pass Flash-Style Online Softmax Attention Pooling
 //    x[B, T, C], query[C], out_y[B, C] — ZERO [B, T] attention matrix in VRAM!
+//    - C <= 128: 8-warp parallel T-stride (`t = wid32; t < T; t += 8`) with 0 inner
+//                barriers + 1 single 8-way Flash (m, l, acc) merge (`2*T -> 1` barrier!).
+//    - C >  128: 256-thread row-parallel Flash online softmax.
 //    Grid: (B, 1, 1), Block: (256, 1, 1)
 // ----------------------------------------------------------------------------
 GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_attention_pool_f32(
@@ -527,7 +530,88 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_attention_pool_f32(
     const uint64_t seq_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(T) * static_cast<uint64_t>(C);
     const uint64_t out_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(C);
 
-    GPU_SHARED float smem[8];
+    GPU_SHARED float s_m[9];
+    GPU_SHARED float s_l[8];
+    GPU_SHARED float s_acc[8 * 128];
+
+    if (C <= 128u) {
+        const uint32_t lane32 = tid & 31u;
+        const uint32_t wid32  = tid >> 5;
+        float q_reg[4];
+        float acc_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = lane32 + j * 32u;
+            q_reg[j] = (c < C) ? query[c] : 0.0f;
+        }
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        for (uint32_t t = wid32; t < T; t += 8u) {
+            const uint64_t row_off = seq_base + static_cast<uint64_t>(t) * static_cast<uint64_t>(C);
+            float xv[4];
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t c = lane32 + j * 32u;
+                if (c < C) {
+                    const float v = x[row_off + c];
+                    xv[j] = v;
+                    dot_part = GPU_FMAF(v, q_reg[j], dot_part);
+                } else {
+                    xv[j] = 0.0f;
+                }
+            }
+            const float score = cml_subwarp32_sum(dot_part) * scale;
+            if (t == wid32) {
+                m_max = score;
+                l_sum = 1.0f;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    acc_reg[j] = xv[j];
+                }
+            } else {
+                const float m_new  = GPU_FMAXF(m_max, score);
+                const float alpha  = GPU_EXPF(m_max - m_new);
+                const float beta_w = GPU_EXPF(score - m_new);
+                l_sum = GPU_FMAF(l_sum, alpha, beta_w);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    acc_reg[j] = GPU_FMAF(acc_reg[j], alpha, beta_w * xv[j]);
+                }
+                m_max = m_new;
+            }
+        }
+        if (lane32 == 0u) {
+            s_m[wid32] = m_max;
+            s_l[wid32] = l_sum;
+        }
+        const uint32_t w_off = wid32 * 128u;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t c = lane32 + j * 32u;
+            if (c < C) {
+                s_acc[w_off + c] = acc_reg[j];
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        if (tid < C) {
+            const uint32_t active_w = (T < 8u) ? T : 8u;
+            float m_global = s_m[0];
+            for (uint32_t w = 1u; w < active_w; ++w) {
+                m_global = GPU_FMAXF(m_global, s_m[w]);
+            }
+            float l_global = 0.0f;
+            float acc_global = 0.0f;
+            for (uint32_t w = 0u; w < active_w; ++w) {
+                const float sc = GPU_EXPF(s_m[w] - m_global);
+                l_global = GPU_FMAF(s_l[w], sc, l_global);
+                acc_global = GPU_FMAF(s_acc[w * 128u + tid], sc, acc_global);
+            }
+            out_y[out_base + tid] = (l_global > 0.0f) ? (acc_global / l_global) : 0.0f;
+        }
+        return;
+    }
 
     if (C <= 1024u) {
         float q_reg[4];
@@ -554,7 +638,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_attention_pool_f32(
                     xv[j] = 0.0f;
                 }
             }
-            float score = cml_block_reduce_sum_256(dot_part, smem) * scale;
+            float score = cml_block_reduce_sum_256(dot_part, s_m) * scale;
             float m_new = GPU_FMAXF(m_max, score);
             float alpha = GPU_EXPF(m_max - m_new);
             float beta_w = GPU_EXPF(score - m_new);
@@ -584,7 +668,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_attention_pool_f32(
         for (uint32_t c = tid; c < C; c += 256u) {
             dot_part = GPU_FMAF(x[row_off + c], query[c], dot_part);
         }
-        float score = cml_block_reduce_sum_256(dot_part, smem) * scale;
+        float score = cml_block_reduce_sum_256(dot_part, s_m) * scale;
         float m_new = GPU_FMAXF(m_max, score);
         float alpha = GPU_EXPF(m_max - m_new);
         float beta_w = GPU_EXPF(score - m_new);
@@ -731,7 +815,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_scale_orient_1pass_f32(
     const uint64_t base = static_cast<uint64_t>(row) * static_cast<uint64_t>(C);
     const float inv_c = 1.0f / static_cast<float>(C);
 
-    GPU_SHARED float smem[8];
+    GPU_SHARED float smem[9];
 
     if (C <= 1024u) {
         float reg[4];
@@ -1753,4 +1837,856 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_wave32_gemv_f32(
             Y[static_cast<uint64_t>(m) * static_cast<uint64_t>(N) + static_cast<uint64_t>(n)] = val;
         }
     }
+}
+
+namespace {
+
+GPU_DEVICE uint32_t cml_f32_to_ordered_u32(float f, bool largest) {
+    uint32_t u = static_cast<uint32_t>(GPU_BITCAST_I32(f));
+    // Place NaNs strictly last in both largest and smallest selection modes.
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0xFFFFFFFFu;
+    }
+    // Canonicalize -0.0f to +0.0f for IEEE-754 tie parity.
+    if (u == 0x80000000u) {
+        u = 0u;
+    }
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    const uint32_t asc = u ^ mask;
+    return largest ? (~asc) : asc;
+}
+
+GPU_DEVICE void cml_dev_fence_block() {
+#if GPU_BACKEND_HIP
+    __threadfence_block();
+    GPU_SYNCTHREADS();
+#else
+    GPU_SYNCTHREADS();
+#endif
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// 24. Fused 1-Pass RGB-D / VLM ViT Patchify + Projection + Optional LayerNorm
+//     0 intermediate NCHW FP32 image DRAM allocations! 4,128 B static LDS, 0 B spills.
+//     flags: bit0 = apply LayerNorm, bit1 = HWC patch flatten (default 0 = CHW Conv2d layout).
+//     Grid: (B * (H/P) * (W/P), 1, 1), Block: (256, 1, 1), ABI: "PPPPPPPPUUUUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_fused_rgbd_patch_norm_f32(
+    const uint8_t* GPU_RESTRICT rgb_u8,
+    const float*   GPU_RESTRICT depth_f32,
+    const float*   GPU_RESTRICT patch_weight,
+    const float*   GPU_RESTRICT patch_bias,
+    const float*   GPU_RESTRICT ln_gamma,
+    const float*   GPU_RESTRICT ln_beta,
+    const float*   GPU_RESTRICT norm_stats,
+    float*         GPU_RESTRICT out_tokens,
+    uint32_t B,
+    uint32_t H,
+    uint32_t W,
+    uint32_t P,
+    uint32_t D_out,
+    uint32_t flags,
+    float    eps,
+    float    inv_depth_max)
+{
+    if (!rgb_u8 || !out_tokens || B == 0u || P == 0u || P > 16u || H < P || W < P || D_out == 0u) return;
+    const uint32_t grid_h = H / P;
+    const uint32_t grid_w = W / P;
+    const uint32_t n_patches = grid_h * grid_w;
+    const uint32_t tok_id = blockIdx.x;
+    if (tok_id >= B * n_patches) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32  = tid >> 5;
+    const uint32_t b = tok_id / n_patches;
+    const uint32_t rem = tok_id - b * n_patches;
+    const uint32_t py_blk = rem / grid_w;
+    const uint32_t px_blk = rem - py_blk * grid_w;
+    const uint32_t y0 = py_blk * P;
+    const uint32_t x0 = px_blk * P;
+
+    const bool has_depth = (depth_f32 != nullptr);
+    const uint32_t C_in = has_depth ? 4u : 3u;
+    const uint32_t pp = P * P;
+    const uint32_t patch_dim = C_in * pp;
+    const bool do_ln = (flags & 1u) != 0u;
+    const bool hwc_layout = (flags & 2u) != 0u;
+
+    GPU_SHARED float4 s_patch4[256];
+    float* s_patch = reinterpret_cast<float*>(s_patch4);
+    GPU_SHARED float s_red[9];
+
+    // Stage one normalized P x P RGB(-D) patch cooperatively into 4 KB LDS.
+    if (tid < pp) {
+        const uint32_t py = tid / P;
+        const uint32_t px = tid - py * P;
+        const uint32_t y = y0 + py;
+        const uint32_t x = x0 + px;
+        const uint64_t pix_idx = (static_cast<uint64_t>(b) * static_cast<uint64_t>(H) + static_cast<uint64_t>(y))
+                               * static_cast<uint64_t>(W) + static_cast<uint64_t>(x);
+        const uint64_t rgb_off = pix_idx * 3ull;
+        constexpr float kInv255 = 1.0f / 255.0f;
+        float r = static_cast<float>(rgb_u8[rgb_off])        * kInv255;
+        float g = static_cast<float>(rgb_u8[rgb_off + 1ull]) * kInv255;
+        float bl = static_cast<float>(rgb_u8[rgb_off + 2ull]) * kInv255;
+        if (norm_stats) {
+            r  = (r  - norm_stats[0]) * norm_stats[3];
+            g  = (g  - norm_stats[1]) * norm_stats[4];
+            bl = (bl - norm_stats[2]) * norm_stats[5];
+        }
+        float d = 0.0f;
+        if (has_depth) {
+            const float raw_d = depth_f32[pix_idx];
+            if (GPU_FINITE(raw_d)) {
+                d = (inv_depth_max > 0.0f) ? gpu_clampf(raw_d * inv_depth_max, 0.0f, 1.0f) : raw_d;
+            }
+        }
+        if (hwc_layout) {
+            const uint32_t pbase = tid * C_in;
+            s_patch[pbase]      = r;
+            s_patch[pbase + 1u] = g;
+            s_patch[pbase + 2u] = bl;
+            if (has_depth) s_patch[pbase + 3u] = d;
+        } else {
+            s_patch[tid]           = r;
+            s_patch[pp + tid]      = g;
+            s_patch[2u * pp + tid] = bl;
+            if (has_depth) s_patch[3u * pp + tid] = d;
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    const uint64_t out_base = static_cast<uint64_t>(tok_id) * static_cast<uint64_t>(D_out);
+    const float inv_d = 1.0f / static_cast<float>(D_out);
+    const uint32_t pd4 = patch_dim >> 2;
+    const bool vec4_w = (patch_weight != nullptr)
+        && ((patch_dim & 3u) == 0u) && (pd4 > 0u)
+        && ((reinterpret_cast<uint64_t>(patch_weight) & 15ull) == 0ull);
+
+    if (D_out <= 1024u) {
+        float reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1 = 0.0f;
+        if (patch_weight) {
+            // Coalesced float4 4-row-unrolled Wave32 GEMV from LDS patch -> register-cached reg[4].
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t base_d = q * 256u + wid32 * 32u;
+                if (base_d < D_out) {
+                    const uint32_t rem_d = D_out - base_d;
+                    const uint32_t n_valid = (rem_d < 32u) ? rem_d : 32u;
+                    uint32_t owner = 0u;
+                    if (vec4_w) {
+                        for (; owner + 3u < n_valid; owner += 4u) {
+                            const uint32_t d0 = base_d + owner;
+                            const float4* w0 = reinterpret_cast<const float4*>(patch_weight + static_cast<uint64_t>(d0)      * static_cast<uint64_t>(patch_dim));
+                            const float4* w1 = reinterpret_cast<const float4*>(patch_weight + static_cast<uint64_t>(d0 + 1u) * static_cast<uint64_t>(patch_dim));
+                            const float4* w2 = reinterpret_cast<const float4*>(patch_weight + static_cast<uint64_t>(d0 + 2u) * static_cast<uint64_t>(patch_dim));
+                            const float4* w3 = reinterpret_cast<const float4*>(patch_weight + static_cast<uint64_t>(d0 + 3u) * static_cast<uint64_t>(patch_dim));
+                            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                            for (uint32_t i = lane32; i < pd4; i += 32u) {
+                                const float4 p4 = s_patch4[i];
+                                const float4 v0 = w0[i];
+                                a0 = GPU_FMAF(p4.x, v0.x, a0);
+                                a0 = GPU_FMAF(p4.y, v0.y, a0);
+                                a0 = GPU_FMAF(p4.z, v0.z, a0);
+                                a0 = GPU_FMAF(p4.w, v0.w, a0);
+                                const float4 v1 = w1[i];
+                                a1 = GPU_FMAF(p4.x, v1.x, a1);
+                                a1 = GPU_FMAF(p4.y, v1.y, a1);
+                                a1 = GPU_FMAF(p4.z, v1.z, a1);
+                                a1 = GPU_FMAF(p4.w, v1.w, a1);
+                                const float4 v2 = w2[i];
+                                a2 = GPU_FMAF(p4.x, v2.x, a2);
+                                a2 = GPU_FMAF(p4.y, v2.y, a2);
+                                a2 = GPU_FMAF(p4.z, v2.z, a2);
+                                a2 = GPU_FMAF(p4.w, v2.w, a2);
+                                const float4 v3 = w3[i];
+                                a3 = GPU_FMAF(p4.x, v3.x, a3);
+                                a3 = GPU_FMAF(p4.y, v3.y, a3);
+                                a3 = GPU_FMAF(p4.z, v3.z, a3);
+                                a3 = GPU_FMAF(p4.w, v3.w, a3);
+                            }
+                            const float r0 = cml_subwarp32_sum(a0) + (patch_bias ? patch_bias[d0]      : 0.0f);
+                            const float r1 = cml_subwarp32_sum(a1) + (patch_bias ? patch_bias[d0 + 1u] : 0.0f);
+                            const float r2 = cml_subwarp32_sum(a2) + (patch_bias ? patch_bias[d0 + 2u] : 0.0f);
+                            const float r3 = cml_subwarp32_sum(a3) + (patch_bias ? patch_bias[d0 + 3u] : 0.0f);
+                            if (lane32 == owner)      { reg[q] = r0; s1 += r0; }
+                            if (lane32 == owner + 1u) { reg[q] = r1; s1 += r1; }
+                            if (lane32 == owner + 2u) { reg[q] = r2; s1 += r2; }
+                            if (lane32 == owner + 3u) { reg[q] = r3; s1 += r3; }
+                        }
+                    }
+                    for (; owner < n_valid; ++owner) {
+                        const uint32_t d_idx = base_d + owner;
+                        const float* w_row = patch_weight + static_cast<uint64_t>(d_idx) * static_cast<uint64_t>(patch_dim);
+                        float acc = 0.0f;
+                        for (uint32_t i = lane32; i < patch_dim; i += 32u) {
+                            acc = GPU_FMAF(s_patch[i], w_row[i], acc);
+                        }
+                        const float val = cml_subwarp32_sum(acc) + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                        if (lane32 == owner) {
+                            reg[q] = val;
+                            s1 += val;
+                        }
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float val = ((d_idx < patch_dim) ? s_patch[d_idx] : 0.0f)
+                                    + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                    reg[q] = val;
+                    s1 += val;
+                }
+            }
+        }
+
+        if (do_ln) {
+            const float mean = cml_block_reduce_sum_256(s1, s_red) * inv_d;
+            float s2 = 0.0f;
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float diff = reg[q] - mean;
+                    reg[q] = diff;
+                    s2 = GPU_FMAF(diff, diff, s2);
+                }
+            }
+            const float inv_std = GPU_RSQRTF(cml_block_reduce_sum_256(s2, s_red) * inv_d + eps);
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float g = ln_gamma ? ln_gamma[d_idx] : 1.0f;
+                    const float bb = ln_beta ? ln_beta[d_idx] : 0.0f;
+                    out_tokens[out_base + d_idx] = GPU_FMAF(reg[q] * inv_std, g, bb);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    out_tokens[out_base + d_idx] = reg[q];
+                }
+            }
+        }
+        return;
+    }
+
+    // Streaming fallback for D_out > 1024 (each lane owns d_blk + tid, zero cross-thread device deps!)
+    float s1 = 0.0f;
+    if (patch_weight) {
+        for (uint32_t d_blk = 0u; d_blk < D_out; d_blk += 256u) {
+            const uint32_t base_d = d_blk + wid32 * 32u;
+            if (base_d < D_out) {
+                const uint32_t rem_d = D_out - base_d;
+                const uint32_t n_valid = (rem_d < 32u) ? rem_d : 32u;
+                for (uint32_t owner = 0u; owner < n_valid; ++owner) {
+                    const uint32_t d_idx = base_d + owner;
+                    const float* w_row = patch_weight + static_cast<uint64_t>(d_idx) * static_cast<uint64_t>(patch_dim);
+                    float acc = 0.0f;
+                    for (uint32_t i = lane32; i < patch_dim; i += 32u) {
+                        acc = GPU_FMAF(s_patch[i], w_row[i], acc);
+                    }
+                    const float val = cml_subwarp32_sum(acc) + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                    if (lane32 == owner) {
+                        out_tokens[out_base + d_idx] = val;
+                        s1 += val;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float val = ((d_idx < patch_dim) ? s_patch[d_idx] : 0.0f)
+                            + (patch_bias ? patch_bias[d_idx] : 0.0f);
+            out_tokens[out_base + d_idx] = val;
+            s1 += val;
+        }
+    }
+    if (do_ln) {
+        const float mean = cml_block_reduce_sum_256(s1, s_red) * inv_d;
+        float s2 = 0.0f;
+        for (uint32_t d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float diff = out_tokens[out_base + d_idx] - mean;
+            s2 = GPU_FMAF(diff, diff, s2);
+        }
+        const float inv_std = GPU_RSQRTF(cml_block_reduce_sum_256(s2, s_red) * inv_d + eps);
+        for (uint32_t d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float diff = out_tokens[out_base + d_idx] - mean;
+            const float g = ln_gamma ? ln_gamma[d_idx] : 1.0f;
+            const float bb = ln_beta ? ln_beta[d_idx] : 0.0f;
+            out_tokens[out_base + d_idx] = GPU_FMAF(diff * inv_std, g, bb);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 25. Multi-CTA Arbitrary-Length O(log N) Blelloch Block Exclusive Prefix Scan
+//     Processes 1024 uint32s/CTA in 4 KB LDS; writes per-block sum to block_sums[blk].
+//     In-place safe (in_vals == out_prefix ok). Grid: (ceil(N/1024), 1, 1), Block: (512, 1, 1)
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(512) void chrono_ml_prefix_scan_block_u32(
+    const uint32_t* GPU_RESTRICT in_vals,
+    uint32_t*       GPU_RESTRICT out_prefix,
+    uint32_t*       GPU_RESTRICT block_sums,
+    uint32_t N)
+{
+    const uint32_t blk = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    GPU_SHARED uint32_t s_data[1024];
+
+    const uint64_t base = static_cast<uint64_t>(blk) * 1024ull;
+    const uint64_t i0 = base + static_cast<uint64_t>(tid);
+    const uint64_t i1 = base + static_cast<uint64_t>(tid + 512u);
+    const uint64_t n64 = static_cast<uint64_t>(N);
+
+    s_data[tid]        = (in_vals && i0 < n64) ? in_vals[i0] : 0u;
+    s_data[tid + 512u] = (in_vals && i1 < n64) ? in_vals[i1] : 0u;
+
+    uint32_t offset = 1u;
+    for (uint32_t d = 512u; d > 0u; d >>= 1u) {
+        GPU_LDS_BARRIER();
+        if (tid < d) {
+            const uint32_t ai = offset * (2u * tid + 1u) - 1u;
+            const uint32_t bi = offset * (2u * tid + 2u) - 1u;
+            s_data[bi] += s_data[ai];
+        }
+        offset <<= 1u;
+    }
+
+    if (tid == 0u) {
+        if (block_sums) block_sums[blk] = s_data[1023u];
+        s_data[1023u] = 0u;
+    }
+
+    for (uint32_t d = 1u; d < 1024u; d <<= 1u) {
+        offset >>= 1u;
+        GPU_LDS_BARRIER();
+        if (tid < d) {
+            const uint32_t ai = offset * (2u * tid + 1u) - 1u;
+            const uint32_t bi = offset * (2u * tid + 2u) - 1u;
+            const uint32_t t = s_data[ai];
+            s_data[ai] = s_data[bi];
+            s_data[bi] += t;
+        }
+    }
+    GPU_LDS_BARRIER();
+
+    if (out_prefix) {
+        if (i0 < n64) out_prefix[i0] = s_data[tid];
+        if (i1 < n64) out_prefix[i1] = s_data[tid + 512u];
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 26. Multi-CTA Arbitrary-Length O(log N) Prefix Scan Block-Offset Propagate
+//     Adds scanned block_offsets[blk] to out_prefix[blk*1024 .. +1023] and writes
+//     exact out_total[0] = block_offsets[last] + block_sums[last].
+//     Grid: (num_blocks, 1, 1), Block: (256, 1, 1), 0 B LDS, ABI: "PPPPUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_prefix_scan_add_u32(
+    uint32_t*       GPU_RESTRICT out_prefix,
+    const uint32_t* GPU_RESTRICT block_offsets,
+    const uint32_t* GPU_RESTRICT block_sums,
+    uint32_t*       GPU_RESTRICT out_total,
+    uint32_t N,
+    uint32_t num_blocks)
+{
+    const uint32_t blk = blockIdx.x;
+    if (blk >= num_blocks) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t off = block_offsets ? block_offsets[blk] : 0u;
+    if (out_prefix && off != 0u) {
+        const uint64_t base = static_cast<uint64_t>(blk) * 1024ull;
+        const uint64_t n64 = static_cast<uint64_t>(N);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint64_t idx = base + static_cast<uint64_t>(tid + k * 256u);
+            if (idx < n64) {
+                out_prefix[idx] += off;
+            }
+        }
+    }
+    if (out_total && (blk + 1u == num_blocks) && tid == 0u) {
+        out_total[0] = off + (block_sums ? block_sums[blk] : 0u);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 27. Single-Kernel Batched O(N) Radix Top-K / Elite Select (1,088 B LDS, 0 DRAM scratch!)
+//     4-pass 8-bit MSB radix histogram narrow-down in s_hist[256] + deterministic
+//     2-phase ballot-compaction gather + optional Batcher odd-even mergesort.
+//     flags: bit0 = largest (1) vs smallest (0), bit1 = sorted output (1) vs unsorted (0).
+//     Grid: (B, 1, 1), Block: (256, 1, 1), ABI: "PPPUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_radix_topk_batched_f32(
+    const float* GPU_RESTRICT scores,
+    float*       GPU_RESTRICT out_vals,
+    int32_t*     GPU_RESTRICT out_idx,
+    uint32_t B,
+    uint32_t N,
+    uint32_t K,
+    uint32_t flags)
+{
+    const uint32_t b = blockIdx.x;
+    if (!scores || b >= B || N == 0u || K == 0u) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32  = tid >> 5;
+    const uint32_t eff_K = (K < N) ? K : N;
+    const bool largest = (flags & 1u) != 0u;
+    const bool want_sorted = (flags & 2u) != 0u;
+
+    const float* row_scores = scores + static_cast<uint64_t>(b) * static_cast<uint64_t>(N);
+    float*       row_vals   = out_vals ? (out_vals + static_cast<uint64_t>(b) * static_cast<uint64_t>(K)) : nullptr;
+    int32_t*     row_idx    = out_idx  ? (out_idx  + static_cast<uint64_t>(b) * static_cast<uint64_t>(K)) : nullptr;
+
+    GPU_SHARED uint32_t s_hist[256];
+    GPU_SHARED uint32_t s_warp[8];
+    GPU_SHARED uint32_t s_meta[4];
+
+    // Pass 1..4: 8-bit MSB radix narrow-down to exact K-th ordered key (0 DRAM scratch writes!)
+    uint32_t prefix_val  = 0u;
+    uint32_t prefix_mask = 0u;
+    uint32_t rem_k       = eff_K;
+
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        const uint32_t shift = 24u - pass * 8u;
+        s_hist[tid] = 0u;
+        GPU_LDS_BARRIER();
+
+        for (uint32_t i = tid; i < N; i += 256u) {
+            const uint32_t key = cml_f32_to_ordered_u32(row_scores[i], largest);
+            if ((key & prefix_mask) == prefix_val) {
+                const uint32_t dig = (key >> shift) & 0xFFu;
+                GPU_ATOMIC_ADD(&s_hist[dig], 1u);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        const uint32_t cnt = s_hist[tid];
+        uint32_t inc = cnt;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            const uint32_t prev = GPU_SHFL_UP32(inc, off);
+            if (lane32 >= off) inc += prev;
+        }
+        if (lane32 == 31u) s_warp[wid32] = inc;
+        GPU_LDS_BARRIER();
+
+        if (wid32 == 0u) {
+            uint32_t w = (lane32 < 8u) ? s_warp[lane32] : 0u;
+            #pragma unroll
+            for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                const uint32_t prev = GPU_SHFL_UP32(w, off);
+                if (lane32 >= off) w += prev;
+            }
+            if (lane32 < 8u) s_warp[lane32] = w;
+        }
+        GPU_LDS_BARRIER();
+
+        const uint32_t warp_off = (wid32 == 0u) ? 0u : s_warp[wid32 - 1u];
+        const uint32_t exc = (inc - cnt) + warp_off;
+        const uint32_t tot = inc + warp_off;
+        if (exc < rem_k && rem_k <= tot) {
+            s_meta[0] = tid;
+            s_meta[1] = rem_k - exc;
+        }
+        GPU_LDS_BARRIER();
+
+        const uint32_t win_dig = s_meta[0];
+        rem_k = s_meta[1];
+        prefix_val  |= (win_dig << shift);
+        prefix_mask |= (0xFFu << shift);
+    }
+
+    const uint32_t kth_key = prefix_val;
+    const uint32_t lane_lt_mask = (1u << lane32) - 1u;
+    uint32_t out_cursor = 0u;
+
+    // Deterministic 2-phase zero-atomic ballot-compaction gather:
+    //   phase 0: strictly better than kth_key (key < kth_key)
+    //   phase 1: exact ties (key == kth_key) until eff_K slots filled
+    for (uint32_t phase = 0u; phase < 2u; ++phase) {
+        if (out_cursor >= eff_K) break;
+        for (uint32_t i0 = 0u; i0 < N && out_cursor < eff_K; i0 += 256u) {
+            const uint32_t i = i0 + tid;
+            bool take = false;
+            float val = 0.0f;
+            if (i < N) {
+                val = row_scores[i];
+                const uint32_t key = cml_f32_to_ordered_u32(val, largest);
+                take = (phase == 0u) ? (key < kth_key) : (key == kth_key);
+            }
+            const uint32_t bm = cml_subwarp32_ballot(take);
+            const uint32_t lane_off = static_cast<uint32_t>(GPU_POPC32(bm & lane_lt_mask));
+            const uint32_t w_cnt = static_cast<uint32_t>(GPU_POPC32(bm));
+            if (lane32 == 0u) s_warp[wid32] = w_cnt;
+            GPU_LDS_BARRIER();
+
+            if (wid32 == 0u) {
+                uint32_t w = (lane32 < 8u) ? s_warp[lane32] : 0u;
+                #pragma unroll
+                for (uint32_t off = 1u; off < 8u; off <<= 1u) {
+                    const uint32_t prev = GPU_SHFL_UP32(w, off);
+                    if (lane32 >= off) w += prev;
+                }
+                if (lane32 < 8u) s_warp[lane32] = w;
+                if (lane32 == 7u) s_meta[2] = w;
+            }
+            GPU_LDS_BARRIER();
+
+            const uint32_t tile_cnt = s_meta[2];
+            if (take) {
+                const uint32_t pos = out_cursor + ((wid32 == 0u) ? 0u : s_warp[wid32 - 1u]) + lane_off;
+                if (pos < eff_K) {
+                    if (row_vals) row_vals[pos] = val;
+                    if (row_idx)  row_idx[pos]  = static_cast<int32_t>(i);
+                }
+            }
+            out_cursor += tile_cnt;
+        }
+    }
+
+    // Optional in-kernel Batcher odd-even mergesort (strictly ascending comparators -> exact for ANY eff_K!)
+    if (want_sorted && eff_K > 1u) {
+        uint32_t p2 = 1u;
+        while (p2 < eff_K) p2 <<= 1u;
+        for (uint32_t p = 1u; p < p2; p <<= 1u) {
+            const uint32_t blk_mask = (p >= 0x80000000u) ? 0u : ~((p << 1) - 1u);
+            for (uint32_t k = p; k > 0u; k >>= 1u) {
+                cml_dev_fence_block();
+                for (uint32_t a = tid; a < p2; a += 256u) {
+                    const bool is_left = (k == p) ? ((a & p) == 0u) : ((a & k) != 0u);
+                    if (!is_left) continue;
+                    const uint32_t bi = a + k;
+                    if (bi >= eff_K) continue;
+                    if ((a & blk_mask) != (bi & blk_mask)) continue;
+
+                    const int32_t ia = row_idx ? row_idx[a] : static_cast<int32_t>(a);
+                    const int32_t ib = row_idx ? row_idx[bi] : static_cast<int32_t>(bi);
+                    const float va = row_vals ? row_vals[a] : row_scores[ia];
+                    const float vb = row_vals ? row_vals[bi] : row_scores[ib];
+                    const uint32_t ka = cml_f32_to_ordered_u32(va, largest);
+                    const uint32_t kb = cml_f32_to_ordered_u32(vb, largest);
+                    if ((ka > kb) || (ka == kb && ia > ib)) {
+                        if (row_vals) {
+                            row_vals[a]  = vb;
+                            row_vals[bi] = va;
+                        }
+                        if (row_idx) {
+                            row_idx[a]  = ib;
+                            row_idx[bi] = ia;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 28. O(HW) 4-Neighbor Anisotropic Perona-Malik Edge Conductivities
+//     Computes cond[B, 4, H, W] (N, S, E, W) directly in GPU VRAM from C-channel
+//     guide[B, C, H, W] with optional per-channel weights[C]:
+//       c_dir = max(exp(-sum_c w_c * (g(y,x) - g(y',x'))^2 * inv_sigma2), min_cond)
+//     Out-of-bounds image borders are clamped strictly to 0.0f (Neumann BC).
+//     Grid: (ceil(H*W/256), B, 1), Block: (256, 1, 1), 0 B LDS, ABI: "PPPUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_cond_f32(
+    const float* GPU_RESTRICT guide,
+    const float* GPU_RESTRICT channel_weights,
+    float*       GPU_RESTRICT out_cond,
+    uint32_t C,
+    uint32_t H,
+    uint32_t W,
+    float    inv_sigma2,
+    float    min_cond)
+{
+    if (!guide || !out_cond || C == 0u || H == 0u || W == 0u) return;
+    const uint32_t hw32 = H * W;
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= hw32) return;
+
+    const uint32_t y = idx / W;
+    const uint32_t x = idx - y * W;
+    const bool has_n = (y > 0u);
+    const bool has_s = (y + 1u < H);
+    const bool has_e = (x + 1u < W);
+    const bool has_w = (x > 0u);
+
+    const uint32_t idx_n = has_n ? (idx - W)  : idx;
+    const uint32_t idx_s = has_s ? (idx + W)  : idx;
+    const uint32_t idx_e = has_e ? (idx + 1u) : idx;
+    const uint32_t idx_w = has_w ? (idx - 1u) : idx;
+
+    const uint64_t hw = static_cast<uint64_t>(hw32);
+    const uint64_t b = static_cast<uint64_t>(blockIdx.y);
+    const float* g_base = guide + b * static_cast<uint64_t>(C) * hw;
+    float*       c_out  = out_cond + b * 4ull * hw;
+
+    float dN = 0.0f;
+    float dS = 0.0f;
+    float dE = 0.0f;
+    float dW = 0.0f;
+
+    if (channel_weights) {
+        for (uint32_t c = 0u; c < C; ++c) {
+            const float* g_c = g_base + static_cast<uint64_t>(c) * hw;
+            const float wc = channel_weights[c];
+            const float v0 = g_c[idx];
+            const float dn = g_c[idx_n] - v0;
+            const float ds = g_c[idx_s] - v0;
+            const float de = g_c[idx_e] - v0;
+            const float dw = g_c[idx_w] - v0;
+            dN = GPU_FMAF(dn * dn, wc, dN);
+            dS = GPU_FMAF(ds * ds, wc, dS);
+            dE = GPU_FMAF(de * de, wc, dE);
+            dW = GPU_FMAF(dw * dw, wc, dW);
+        }
+    } else {
+        for (uint32_t c = 0u; c < C; ++c) {
+            const float* g_c = g_base + static_cast<uint64_t>(c) * hw;
+            const float v0 = g_c[idx];
+            const float dn = g_c[idx_n] - v0;
+            const float ds = g_c[idx_s] - v0;
+            const float de = g_c[idx_e] - v0;
+            const float dw = g_c[idx_w] - v0;
+            dN = GPU_FMAF(dn, dn, dN);
+            dS = GPU_FMAF(ds, ds, dS);
+            dE = GPU_FMAF(de, de, dE);
+            dW = GPU_FMAF(dw, dw, dW);
+        }
+    }
+
+    const float floor_c = GPU_FMAXF(min_cond, 0.0f);
+    const float neg_inv_s2 = -inv_sigma2;
+    c_out[idx]             = has_n ? GPU_FMAXF(GPU_EXPF(dN * neg_inv_s2), floor_c) : 0.0f;
+    c_out[hw + idx]        = has_s ? GPU_FMAXF(GPU_EXPF(dS * neg_inv_s2), floor_c) : 0.0f;
+    c_out[2ull * hw + idx] = has_e ? GPU_FMAXF(GPU_EXPF(dE * neg_inv_s2), floor_c) : 0.0f;
+    c_out[3ull * hw + idx] = has_w ? GPU_FMAXF(GPU_EXPF(dW * neg_inv_s2), floor_c) : 0.0f;
+}
+
+// ----------------------------------------------------------------------------
+// 29. O(HW) Checkerboard Red-Black SOR Anisotropic Depth Diffusion Step
+//     Performs one parity (0=red, 1=black) relaxation sweep over depth[B, H, W]
+//     using cond[B, 4, H, W] (N, S, E, W), optional z_meas[B, H, W], optional
+//     valid_mask[B, H, W], data fidelity weight lambda_data, and optional
+//     quadratic quantization-envelope clamp (env_abs + env_quad * z_meas^2).
+//     In-place (depth_out == depth_in) dispatches 100%-active packed parity lanes
+//     (ceil(half_n/256) blocks); out-of-place copies inactive parity verbatim.
+//     Block: (256, 1, 1), 0 B LDS, ABI: "PPPPPUUUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
+    const float* depth_in,
+    const float* GPU_RESTRICT cond,
+    const float* GPU_RESTRICT z_meas,
+    const float* GPU_RESTRICT valid_mask,
+    float*       depth_out,
+    uint32_t H,
+    uint32_t W,
+    uint32_t parity,
+    float    omega,
+    float    lambda_data,
+    float    env_abs,
+    float    env_quad)
+{
+    if (!depth_in || !cond || !depth_out || H == 0u || W == 0u) return;
+    const uint32_t hw32 = H * W;
+    const uint32_t p = parity & 1u;
+    const uint32_t tid32 = blockIdx.x * 256u + threadIdx.x;
+    const uint64_t hw = static_cast<uint64_t>(hw32);
+    const uint64_t b = static_cast<uint64_t>(blockIdx.y);
+
+    const float* d_in  = depth_in + b * hw;
+    float*       d_out = depth_out + b * hw;
+    const float* c_in  = cond + b * 4ull * hw;
+    const float* zm_in = z_meas ? (z_meas + b * hw) : nullptr;
+    const float* vm_in = valid_mask ? (valid_mask + b * hw) : nullptr;
+
+    uint32_t idx = 0u;
+    uint32_t y = 0u;
+    uint32_t x = 0u;
+
+    const bool in_place = (static_cast<const float*>(depth_out) == depth_in);
+    if (in_place) {
+        if ((W & 1u) == 0u) {
+            const uint32_t half_w = W >> 1;
+            const uint32_t half_n = H * half_w;
+            if (tid32 >= half_n) return;
+            y = tid32 / half_w;
+            const uint32_t k = tid32 - y * half_w;
+            x = (k << 1) + ((y ^ p) & 1u);
+            idx = y * W + x;
+        } else {
+            idx = (tid32 << 1) + p;
+            if (idx >= hw32) return;
+            y = idx / W;
+            x = idx - y * W;
+        }
+    } else {
+        if (tid32 >= hw32) return;
+        idx = tid32;
+        y = idx / W;
+        x = idx - y * W;
+        if (((y + x) & 1u) != p) {
+            d_out[idx] = d_in[idx];
+            return;
+        }
+    }
+
+    float num = 0.0f;
+    float den = 0.0f;
+    if (y > 0u) {
+        const float dn = d_in[idx - W];
+        if (GPU_FINITE(dn)) {
+            const float c = c_in[idx];
+            num = GPU_FMAF(c, dn, num);
+            den += c;
+        }
+    }
+    if (y + 1u < H) {
+        const float dn = d_in[idx + W];
+        if (GPU_FINITE(dn)) {
+            const float c = c_in[hw + idx];
+            num = GPU_FMAF(c, dn, num);
+            den += c;
+        }
+    }
+    if (x + 1u < W) {
+        const float dn = d_in[idx + 1u];
+        if (GPU_FINITE(dn)) {
+            const float c = c_in[2ull * hw + idx];
+            num = GPU_FMAF(c, dn, num);
+            den += c;
+        }
+    }
+    if (x > 0u) {
+        const float dn = d_in[idx - 1u];
+        if (GPU_FINITE(dn)) {
+            const float c = c_in[3ull * hw + idx];
+            num = GPU_FMAF(c, dn, num);
+            den += c;
+        }
+    }
+
+    float zm = 0.0f;
+    float vm = 1.0f;
+    bool z_ok = false;
+    if (zm_in) {
+        zm = zm_in[idx];
+        z_ok = GPU_FINITE(zm) && (zm > 0.0f);
+        if (vm_in) {
+            vm = GPU_FMAXF(vm_in[idx], 0.0f);
+        }
+        if (z_ok && vm > 0.0f && lambda_data > 0.0f) {
+            const float lam = lambda_data * vm;
+            num = GPU_FMAF(lam, zm, num);
+            den += lam;
+        }
+    }
+
+    const float d0 = d_in[idx];
+    const bool d0_ok = GPU_FINITE(d0);
+    float d_new = d0_ok ? d0 : 0.0f;
+    if (den > 1e-12f) {
+        const float d_gs = num / den;
+        d_new = d0_ok ? GPU_FMAF(omega, d_gs - d0, d0) : d_gs;
+    }
+
+    if (zm_in && z_ok && (vm_in == nullptr || vm >= 0.5f) && (env_abs > 0.0f || env_quad > 0.0f)) {
+        const float env = GPU_FMAXF(GPU_FMAF(env_quad, zm * zm, env_abs), 0.0f);
+        d_new = gpu_clampf(d_new, zm - env, zm + env);
+    }
+
+    d_out[idx] = d_new;
+}
+
+// ----------------------------------------------------------------------------
+// 30. O(HW) Outward Unit Pinhole Surface Normals from Metric Depth
+//     Computes normals[B, 3, H, W] from depth[B, H, W] with intrinsics (fx, fy):
+//       n = normalize(+gx * fx / z, -gy * fy / z, -1.0f)
+//     Central differences on valid interior pairs, one-sided boundary/void-edge
+//     guards, and exact (0, 0, -1) fallback wherever !isfinite(z) || z <= z_min.
+//     Grid: (ceil(H*W/256), B, 1), Block: (256, 1, 1), 0 B LDS, ABI: "PPUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_depth_normals_f32(
+    const float* GPU_RESTRICT depth,
+    float*       GPU_RESTRICT out_normals,
+    uint32_t H,
+    uint32_t W,
+    float    fx,
+    float    fy,
+    float    z_min)
+{
+    if (!depth || !out_normals || H == 0u || W == 0u) return;
+    const uint32_t hw32 = H * W;
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= hw32) return;
+
+    const uint64_t hw = static_cast<uint64_t>(hw32);
+    const uint64_t b = static_cast<uint64_t>(blockIdx.y);
+    const float* d_in = depth + b * hw;
+    float* n_out = out_normals + b * 3ull * hw;
+
+    const float z_floor = GPU_FMAXF(z_min, 0.0f);
+    const float z = d_in[idx];
+    if (!GPU_FINITE(z) || z <= z_floor) {
+        n_out[idx]             = 0.0f;
+        n_out[hw + idx]        = 0.0f;
+        n_out[2ull * hw + idx] = -1.0f;
+        return;
+    }
+
+    const uint32_t y = idx / W;
+    const uint32_t x = idx - y * W;
+
+    float gx = 0.0f;
+    {
+        const float zl = (x > 0u) ? d_in[idx - 1u] : 0.0f;
+        const float zr = (x + 1u < W) ? d_in[idx + 1u] : 0.0f;
+        const bool has_l = (x > 0u) && GPU_FINITE(zl) && (zl > z_floor);
+        const bool has_r = (x + 1u < W) && GPU_FINITE(zr) && (zr > z_floor);
+        if (has_l && has_r) {
+            gx = 0.5f * (zr - zl);
+        } else if (has_r) {
+            gx = zr - z;
+        } else if (has_l) {
+            gx = z - zl;
+        }
+    }
+
+    float gy = 0.0f;
+    {
+        const float zu = (y > 0u) ? d_in[idx - W] : 0.0f;
+        const float zd = (y + 1u < H) ? d_in[idx + W] : 0.0f;
+        const bool has_u = (y > 0u) && GPU_FINITE(zu) && (zu > z_floor);
+        const bool has_d = (y + 1u < H) && GPU_FINITE(zd) && (zd > z_floor);
+        if (has_u && has_d) {
+            gy = 0.5f * (zd - zu);
+        } else if (has_d) {
+            gy = zd - z;
+        } else if (has_u) {
+            gy = z - zu;
+        }
+    }
+
+    const float inv_z = 1.0f / z;
+    const float rx =  gx * fx * inv_z;
+    const float ry = -gy * fy * inv_z;
+    const float inv_norm = GPU_RSQRTF(GPU_FMAF(rx, rx, GPU_FMAF(ry, ry, 1.0f)));
+
+    n_out[idx]             = rx * inv_norm;
+    n_out[hw + idx]        = ry * inv_norm;
+    n_out[2ull * hw + idx] = -inv_norm;
 }

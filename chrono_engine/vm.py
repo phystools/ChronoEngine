@@ -54,6 +54,8 @@ class VmOpCode(IntEnum):
     SCALE_ORIENT = 6
     AXPBY = 7
     VEC_FMA = 8
+    LINEAR_SCAN_STEP = 9
+    WAVE32_GEMV = 10
 
 
 def f32_to_u32(val: float) -> int:
@@ -121,6 +123,45 @@ def _infer_md(
     raise ValueError("M and D must be provided explicitly when `a` is not a VmSlice")
 
 
+def _ranges_overlap(start_a: int, size_a: int, start_b: int, size_b: int) -> bool:
+    return size_a > 0 and size_b > 0 and (start_a < start_b + size_b) and (start_b < start_a + size_a)
+
+
+def _validate_wave32_gemv_aliasing(
+    off_a: int,
+    off_b: int,
+    off_c: int,
+    off_out: int,
+    M: int,
+    N: int,
+    K: int,
+) -> None:
+    """Reject unsafe WAVE32_GEMV buffer overlaps; allow row-local LDS in-place when K <= 1024."""
+    if off_a == VM_NULL_OFFSET or off_b == VM_NULL_OFFSET or off_out == VM_NULL_OFFSET:
+        return
+    if M <= 0 or N <= 0 or K <= 0:
+        return
+    x_bytes = M * K * 4
+    w_bytes = N * K * 4
+    out_bytes = M * N * 4
+    if _ranges_overlap(off_a, x_bytes, off_out, out_bytes):
+        in_place_ok = (off_a == off_out) and (K <= 1024) and (N == K or M == 1)
+        if not in_place_ok:
+            raise ValueError(
+                f"WAVE32_GEMV unsafe x/out overlap (off_a={off_a}, off_out={off_out}, "
+                f"M={M}, N={N}, K={K}): in-place aliasing requires off_a == off_out, "
+                f"K <= 1024, and (N == K or M == 1); otherwise allocate a separate output slice."
+            )
+    if _ranges_overlap(off_b, w_bytes, off_out, out_bytes):
+        raise ValueError(
+            f"WAVE32_GEMV weight/out overlap (off_b={off_b}, off_out={off_out}, M={M}, N={N}, K={K})"
+        )
+    if off_c != VM_NULL_OFFSET and _ranges_overlap(off_c, N * 4, off_out, out_bytes):
+        raise ValueError(
+            f"WAVE32_GEMV bias/out overlap (off_c={off_c}, off_out={off_out}, M={M}, N={N}, K={K})"
+        )
+
+
 def _resolve_act_mode(act: str | int) -> int:
     if isinstance(act, int):
         if act < 0 or act > 4:
@@ -171,16 +212,23 @@ class VmProgram:
         param1: int = 0,
         param2: int = 0,
     ) -> "VmProgram":
+        off_a = _resolve_off(a) & 0xFFFFFFFF
+        off_b = _resolve_off(b) & 0xFFFFFFFF
+        off_c = _resolve_off(c) & 0xFFFFFFFF
+        off_out = _resolve_off(out) & 0xFFFFFFFF
+        off_aux = _resolve_off(aux) & 0xFFFFFFFF
+        if int(opcode) == int(VmOpCode.WAVE32_GEMV):
+            _validate_wave32_gemv_aliasing(off_a, off_b, off_c, off_out, int(M), int(D), int(param0))
         word = (
             int(opcode) & 0xFFFFFFFF,
             int(flags) & 0xFFFFFFFF,
             int(M) & 0xFFFFFFFF,
             int(D) & 0xFFFFFFFF,
-            _resolve_off(a) & 0xFFFFFFFF,
-            _resolve_off(b) & 0xFFFFFFFF,
-            _resolve_off(c) & 0xFFFFFFFF,
-            _resolve_off(out) & 0xFFFFFFFF,
-            _resolve_off(aux) & 0xFFFFFFFF,
+            off_a,
+            off_b,
+            off_c,
+            off_out,
+            off_aux,
             int(param0) & 0xFFFFFFFF,
             int(param1) & 0xFFFFFFFF,
             int(param2) & 0xFFFFFFFF,
@@ -357,6 +405,66 @@ class VmProgram:
             b=b,
             c=c,
             out=out,
+        )
+
+    def linear_scan_step(
+        self,
+        a: VmSlice | int,
+        b: VmSlice | int | None,
+        h_prev: VmSlice | int | None,
+        out: VmSlice | int,
+        *,
+        aux: VmSlice | int | None = None,
+        M: int | None = None,
+        D: int | None = None,
+        a_1d: bool = False,
+        b_1d: bool = False,
+    ) -> "VmProgram":
+        """O(1) stateful linear recurrence step: `out = a * h_prev + b` (optional copy to `aux`)."""
+        ref_slot = out if isinstance(out, VmSlice) else (h_prev if isinstance(h_prev, VmSlice) else a)
+        eff_M, eff_D = _infer_md(ref_slot, M, D)
+        flags = (1 if a_1d else 0) | (2 if b_1d else 0)
+        return self.add_op(
+            VmOpCode.LINEAR_SCAN_STEP,
+            eff_M,
+            eff_D,
+            flags=flags,
+            a=a,
+            b=b,
+            c=h_prev,
+            out=out,
+            aux=aux,
+        )
+
+    def wave32_gemv(
+        self,
+        x: VmSlice | int,
+        weight: VmSlice | int,
+        out: VmSlice | int,
+        *,
+        bias: VmSlice | int | None = None,
+        act: str | int | None = None,
+        M: int | None = None,
+        N: int | None = None,
+        K: int | None = None,
+    ) -> "VmProgram":
+        """Row-local Wave32 GEMV: `out[M, N] = act(x[M, K] @ weight[N, K]^T + bias[N])`."""
+        eff_M = int(M) if M is not None else (x.rows if isinstance(x, VmSlice) else (out.rows if isinstance(out, VmSlice) else 0))
+        eff_K = int(K) if K is not None else (x.cols if isinstance(x, VmSlice) else (weight.cols if isinstance(weight, VmSlice) else 0))
+        eff_N = int(N) if N is not None else (out.cols if isinstance(out, VmSlice) else (weight.rows if isinstance(weight, VmSlice) else 0))
+        if eff_M <= 0 or eff_N <= 0 or eff_K <= 0:
+            raise ValueError(f"wave32_gemv requires positive (M, N, K), got ({eff_M}, {eff_N}, {eff_K})")
+        act_mode = 0xFFFFFFFF if act is None else _resolve_act_mode(act)
+        return self.add_op(
+            VmOpCode.WAVE32_GEMV,
+            eff_M,
+            eff_N,
+            a=x,
+            b=weight,
+            c=bias,
+            out=out,
+            param0=eff_K,
+            param1=act_mode,
         )
 
     def halt(self) -> "VmProgram":
@@ -601,6 +709,35 @@ def run_vm_program_ref(
                     c = np.float32(0.0)
                 _write_f32(buf, off_out, (a * b + c).astype(np.float32))
 
+        elif opcode == int(VmOpCode.LINEAR_SCAN_STEP):
+            if off_a != VM_NULL_OFFSET and (off_out != VM_NULL_OFFSET or off_aux != VM_NULL_OFFSET):
+                a = _read_f32(buf, off_a, (D,))[None, :] if (flags & 1) else _read_f32(buf, off_a, (M, D))
+                if off_b != VM_NULL_OFFSET:
+                    b = _read_f32(buf, off_b, (D,))[None, :] if (flags & 2) else _read_f32(buf, off_b, (M, D))
+                else:
+                    b = np.float32(0.0)
+                h_prev = _read_f32(buf, off_c, (M, D)) if off_c != VM_NULL_OFFSET else np.float32(0.0)
+                h_new = (a * h_prev + b).astype(np.float32)
+                if off_out != VM_NULL_OFFSET:
+                    _write_f32(buf, off_out, h_new)
+                if off_aux != VM_NULL_OFFSET:
+                    _write_f32(buf, off_aux, h_new)
+
+        elif opcode == int(VmOpCode.WAVE32_GEMV):
+            K = param0
+            act_mode = param1
+            if off_a != VM_NULL_OFFSET and off_b != VM_NULL_OFFSET and off_out != VM_NULL_OFFSET and K > 0:
+                _validate_wave32_gemv_aliasing(off_a, off_b, off_c, off_out, M, D, K)
+                x = _read_f32(buf, off_a, (M, K))
+                w_mat = _read_f32(buf, off_b, (D, K))
+                y = np.matmul(x, w_mat.T).astype(np.float32)
+                if off_c != VM_NULL_OFFSET:
+                    bias = _read_f32(buf, off_c, (D,))
+                    y = (y + bias[None, :]).astype(np.float32)
+                if act_mode != 0xFFFFFFFF:
+                    y = _ref_apply_act_f32(y, act_mode)
+                _write_f32(buf, off_out, y)
+
         else:
             raise ValueError(f"Unknown ChronoVM opcode {opcode} at instruction {idx}")
 
@@ -817,6 +954,20 @@ class ChronoVM:
             words = words.reshape(-1, VM_OP_WORDS)
         if words.ndim != 2 or words.shape[1] != VM_OP_WORDS or words.shape[0] == 0:
             raise ValueError(f"Invalid bytecode array shape: {words.shape}")
+        for row_idx in range(int(words.shape[0])):
+            op_id = int(words[row_idx, 0])
+            if op_id == int(VmOpCode.HALT):
+                break
+            if op_id == int(VmOpCode.WAVE32_GEMV):
+                _validate_wave32_gemv_aliasing(
+                    int(words[row_idx, 4]),
+                    int(words[row_idx, 5]),
+                    int(words[row_idx, 6]),
+                    int(words[row_idx, 7]),
+                    int(words[row_idx, 2]),
+                    int(words[row_idx, 3]),
+                    int(words[row_idx, 9]),
+                )
         nops = int(words.shape[0])
         rc = self.lib.cvm_upload_program(self.handle, words.ctypes.data, nops)
         if rc != 0:

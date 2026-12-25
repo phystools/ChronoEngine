@@ -52,6 +52,13 @@ struct ChronoMLCtx {
     void* k_prefix_scan = nullptr;
     void* k_radix_scatter = nullptr;
     void* k_wave32_gemv = nullptr;
+    void* k_fused_rgbd_patch = nullptr;
+    void* k_prefix_scan_block = nullptr;
+    void* k_prefix_scan_add = nullptr;
+    void* k_radix_topk = nullptr;
+    void* k_aniso_depth_cond = nullptr;
+    void* k_aniso_depth_rbsor = nullptr;
+    void* k_depth_normals = nullptr;
 
     void*  d_scan_scratch = nullptr;
     size_t scan_scratch_bytes = 0u;
@@ -204,7 +211,14 @@ HS_EXPORT void* cml_create(const char* backend, int device_id, const char* modul
         ctx->gpu->get_function(ctx->mod, "chrono_ml_radix_hist_u32", ctx->k_radix_hist) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_prefix_scan_u32", ctx->k_prefix_scan) &&
         ctx->gpu->get_function(ctx->mod, "chrono_ml_radix_scatter_u32", ctx->k_radix_scatter) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_ml_wave32_gemv_f32", ctx->k_wave32_gemv);
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_wave32_gemv_f32", ctx->k_wave32_gemv) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_fused_rgbd_patch_norm_f32", ctx->k_fused_rgbd_patch) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_prefix_scan_block_u32", ctx->k_prefix_scan_block) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_prefix_scan_add_u32", ctx->k_prefix_scan_add) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_radix_topk_batched_f32", ctx->k_radix_topk) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_aniso_depth_cond_f32", ctx->k_aniso_depth_cond) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_aniso_depth_rbsor_f32", ctx->k_aniso_depth_rbsor) &&
+        ctx->gpu->get_function(ctx->mod, "chrono_ml_depth_normals_f32", ctx->k_depth_normals);
     if (!ok) {
         std::fprintf(stderr, "[cml_create] Missing one or more Chrono v4.2.3 ML kernels in module: %s\n", module_path);
         return nullptr;
@@ -719,12 +733,84 @@ HS_EXPORT int cml_prefix_scan_u32(
     uint32_t N, int sync)
 {
     auto* ctx = static_cast<ChronoMLCtx*>(handle);
-    if (!ctx || !ctx->k_prefix_scan || N > 1024u) return -1;
+    if (!ctx || !ctx->k_prefix_scan) return -1;
     if (N > 0u && (!p_in || !p_out_prefix)) return -1;
     void *in_p = cml_ptr(p_in), *pre_p = cml_ptr(p_out_prefix), *tot_p = cml_ptr(p_out_total);
-    void* args[] = {&in_p, &pre_p, &tot_p, &N};
+
+    if (N <= 1024u) {
+        void* args[] = {&in_p, &pre_p, &tot_p, &N};
+        cml_begin_time(ctx, sync != 0);
+        if (!ctx->gpu->launch(ctx->k_prefix_scan, 1u, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+        return cml_end_sync(ctx, sync) ? 0 : -1;
+    }
+
+    if (!ctx->k_prefix_scan_block || !ctx->k_prefix_scan_add) return -1;
+
+    // Arbitrary-length recursive multi-CTA Blelloch scan (0 host syncs!).
+    // Each level reduces by 1024x -> at most 4 levels cover full uint32_t range.
+    struct ScanLevel {
+        uint32_t n;
+        uint32_t num_blocks;
+        size_t   sums_off;
+        size_t   offs_off;
+    };
+    ScanLevel levels[8];
+    int num_levels = 0;
+    size_t total_scratch = 0u;
+    uint32_t cur_n = N;
+    while (cur_n > 1024u && num_levels < 8) {
+        const uint32_t nb = (cur_n + 1023u) / 1024u;
+        const size_t seg = (static_cast<size_t>(nb) * sizeof(uint32_t) + 255u) & ~size_t(255u);
+        levels[num_levels].n = cur_n;
+        levels[num_levels].num_blocks = nb;
+        levels[num_levels].sums_off = total_scratch;
+        total_scratch += seg;
+        levels[num_levels].offs_off = total_scratch;
+        total_scratch += seg;
+        ++num_levels;
+        cur_n = nb;
+    }
+    if (cur_n > 1024u || !cml_ensure_scan_scratch(ctx, total_scratch)) return -1;
+
+    uint8_t* sbase = static_cast<uint8_t*>(ctx->d_scan_scratch);
+    void* null_p = nullptr;
+
     cml_begin_time(ctx, sync != 0);
-    if (!ctx->gpu->launch(ctx->k_prefix_scan, 1u, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    // Up-sweep: per-1024-element block scans emitting block_sums[lvl]
+    for (int lvl = 0; lvl < num_levels; ++lvl) {
+        void* src_p = (lvl == 0) ? in_p : static_cast<void*>(sbase + levels[lvl - 1].sums_off);
+        void* dst_p = (lvl == 0) ? pre_p : static_cast<void*>(sbase + levels[lvl - 1].offs_off);
+        void* sums_p = static_cast<void*>(sbase + levels[lvl].sums_off);
+        uint32_t lvl_n = levels[lvl].n;
+        void* bargs[] = {&src_p, &dst_p, &sums_p, &lvl_n};
+        if (!ctx->gpu->launch(ctx->k_prefix_scan_block, levels[lvl].num_blocks, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, bargs)) {
+            return -1;
+        }
+    }
+    // Top-level single-CTA Blelloch scan (cur_n <= 1024)
+    {
+        const int top = num_levels - 1;
+        void* top_sums = static_cast<void*>(sbase + levels[top].sums_off);
+        void* top_offs = static_cast<void*>(sbase + levels[top].offs_off);
+        uint32_t top_n = levels[top].num_blocks;
+        void* targs[] = {&top_sums, &top_offs, &null_p, &top_n};
+        if (!ctx->gpu->launch(ctx->k_prefix_scan, 1u, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, targs)) {
+            return -1;
+        }
+    }
+    // Down-sweep: propagate scanned block offsets back down to level 0
+    for (int lvl = num_levels - 1; lvl >= 0; --lvl) {
+        void* dst_p = (lvl == 0) ? pre_p : static_cast<void*>(sbase + levels[lvl - 1].offs_off);
+        void* offs_p = static_cast<void*>(sbase + levels[lvl].offs_off);
+        void* sums_p = static_cast<void*>(sbase + levels[lvl].sums_off);
+        void* tot_arg = (lvl == 0) ? tot_p : null_p;
+        uint32_t lvl_n = levels[lvl].n;
+        uint32_t lvl_nb = levels[lvl].num_blocks;
+        void* aargs[] = {&dst_p, &offs_p, &sums_p, &tot_arg, &lvl_n, &lvl_nb};
+        if (!ctx->gpu->launch(ctx->k_prefix_scan_add, lvl_nb, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, aargs)) {
+            return -1;
+        }
+    }
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }
 
@@ -800,5 +886,207 @@ HS_EXPORT int cml_wave32_gemv_f32(
     const uint32_t gy = (M < 65535u) ? M : 65535u;
     cml_begin_time(ctx, sync != 0);
     if (!ctx->gpu->launch(ctx->k_wave32_gemv, gx, gy, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) return -1;
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 24. Fused 1-Pass RGB-D / VLM ViT Patchify + Projection + Optional LayerNorm ---
+
+HS_EXPORT int cml_fused_rgbd_patch_norm_f32(
+    void* handle,
+    uint64_t p_rgb_u8, uint64_t p_depth_f32, uint64_t p_patch_weight, uint64_t p_patch_bias,
+    uint64_t p_ln_gamma, uint64_t p_ln_beta, uint64_t p_norm_stats, uint64_t p_out_tokens,
+    uint32_t B, uint32_t H, uint32_t W, uint32_t P, uint32_t D_out,
+    uint32_t flags, float eps, float inv_depth_max, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_fused_rgbd_patch || !p_rgb_u8 || !p_out_tokens ||
+        B == 0u || P == 0u || P > 16u || H < P || W < P || D_out == 0u) {
+        return -1;
+    }
+    const uint32_t grid_h = H / P;
+    const uint32_t grid_w = W / P;
+    const uint64_t total_tokens = static_cast<uint64_t>(B) * static_cast<uint64_t>(grid_h) * static_cast<uint64_t>(grid_w);
+    if (total_tokens == 0ull || total_tokens > 0x7FFFFFFFull) return -1;
+
+    void *rgb = cml_ptr(p_rgb_u8), *dep = cml_ptr(p_depth_f32);
+    void *pw = cml_ptr(p_patch_weight), *pb = cml_ptr(p_patch_bias);
+    void *lg = cml_ptr(p_ln_gamma), *lb = cml_ptr(p_ln_beta);
+    void *ns = cml_ptr(p_norm_stats), *out = cml_ptr(p_out_tokens);
+    void* args[] = {
+        &rgb, &dep, &pw, &pb, &lg, &lb, &ns, &out,
+        &B, &H, &W, &P, &D_out, &flags, &eps, &inv_depth_max
+    };
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_fused_rgbd_patch, static_cast<uint32_t>(total_tokens), 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) {
+        return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 27. Single-Kernel Batched O(N) Radix Top-K / Elite Select ---
+
+HS_EXPORT int cml_radix_topk_f32(
+    void* handle,
+    uint64_t p_scores, uint64_t p_out_vals, uint64_t p_out_idx,
+    uint32_t B, uint32_t N, uint32_t K, uint32_t flags, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_radix_topk || !p_scores || (!p_out_vals && !p_out_idx) ||
+        B == 0u || N == 0u || K == 0u || K > N) {
+        return -1;
+    }
+    void *sc = cml_ptr(p_scores), *ov = cml_ptr(p_out_vals), *oi = cml_ptr(p_out_idx);
+    void* args[] = {&sc, &ov, &oi, &B, &N, &K, &flags};
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_radix_topk, B, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) {
+        return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// --- 28..30. O(HW) Anisotropic Depth Diffusion (Perona-Malik + Red-Black SOR) & Pinhole Normals ---
+
+HS_EXPORT int cml_aniso_depth_cond_f32(
+    void* handle,
+    uint64_t p_guide, uint64_t p_channel_weights, uint64_t p_out_cond,
+    uint32_t B, uint32_t C, uint32_t H, uint32_t W,
+    float inv_sigma2, float min_cond, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_aniso_depth_cond || !p_guide || !p_out_cond ||
+        B == 0u || C == 0u || H == 0u || W == 0u) {
+        return -1;
+    }
+    const uint64_t hw64 = static_cast<uint64_t>(H) * static_cast<uint64_t>(W);
+    if (hw64 == 0ull || hw64 > 0x7FFFFFFFull) return -1;
+    const uint32_t gx = static_cast<uint32_t>((hw64 + 255ull) / 256ull);
+    void *g = cml_ptr(p_guide), *cw = cml_ptr(p_channel_weights), *oc = cml_ptr(p_out_cond);
+    void* args[] = {&g, &cw, &oc, &C, &H, &W, &inv_sigma2, &min_cond};
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_aniso_depth_cond, gx, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) {
+        return -1;
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_aniso_depth_rbsor_f32(
+    void* handle,
+    uint64_t p_depth_in, uint64_t p_cond, uint64_t p_z_meas, uint64_t p_valid_mask, uint64_t p_depth_out,
+    uint32_t B, uint32_t H, uint32_t W, uint32_t parity,
+    float omega, float lambda_data, float env_abs, float env_quad, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_aniso_depth_rbsor || !p_depth_in || !p_cond || !p_depth_out ||
+        B == 0u || H == 0u || W == 0u) {
+        return -1;
+    }
+    const uint64_t hw64 = static_cast<uint64_t>(H) * static_cast<uint64_t>(W);
+    if (hw64 == 0ull || hw64 > 0x7FFFFFFFull) return -1;
+    uint32_t p = parity & 1u;
+    const bool in_place = (p_depth_in == p_depth_out);
+    const uint64_t n_threads = in_place ? ((hw64 + 1ull - static_cast<uint64_t>(p)) >> 1) : hw64;
+
+    void *di = cml_ptr(p_depth_in), *co = cml_ptr(p_cond);
+    void *zm = cml_ptr(p_z_meas), *vm = cml_ptr(p_valid_mask), *dout = cml_ptr(p_depth_out);
+    void* args[] = {&di, &co, &zm, &vm, &dout, &H, &W, &p, &omega, &lambda_data, &env_abs, &env_quad};
+    cml_begin_time(ctx, sync != 0);
+    if (n_threads > 0ull) {
+        const uint32_t gx = static_cast<uint32_t>((n_threads + 255ull) / 256ull);
+        if (!ctx->gpu->launch(ctx->k_aniso_depth_rbsor, gx, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) {
+            return -1;
+        }
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+// Fused 1-call zero-intermediate-sync anisotropic depth diffusion driver:
+// Launches 1 conductivity kernel + 2 * iters Red-Black SOR sweeps completely on GPU.
+HS_EXPORT int cml_anisotropic_depth_diffuse_f32(
+    void* handle,
+    uint64_t p_depth_in, uint64_t p_guide, uint64_t p_channel_weights,
+    uint64_t p_z_meas, uint64_t p_valid_mask,
+    uint64_t p_cond_scratch, uint64_t p_depth_out,
+    uint32_t B, uint32_t C, uint32_t H, uint32_t W, uint32_t iters,
+    float omega, float sigma, float lambda_data, float env_abs, float env_quad, float min_cond,
+    int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_aniso_depth_cond || !ctx->k_aniso_depth_rbsor ||
+        !p_depth_in || !p_guide || !p_depth_out ||
+        B == 0u || C == 0u || H == 0u || W == 0u) {
+        return -1;
+    }
+    const uint64_t hw64 = static_cast<uint64_t>(H) * static_cast<uint64_t>(W);
+    if (hw64 == 0ull || hw64 > 0x7FFFFFFFull) return -1;
+
+    void* cond_ptr = cml_ptr(p_cond_scratch);
+    if (!cond_ptr) {
+        const size_t cond_bytes = static_cast<size_t>(B) * 4u * static_cast<size_t>(hw64) * sizeof(float);
+        if (!cml_ensure_scan_scratch(ctx, cond_bytes)) return -1;
+        cond_ptr = ctx->d_scan_scratch;
+    }
+
+    void *di = cml_ptr(p_depth_in), *dout = cml_ptr(p_depth_out);
+    if (dout != di) {
+        const size_t dep_bytes = static_cast<size_t>(B) * static_cast<size_t>(hw64) * sizeof(float);
+        if (!ctx->gpu->memcpy_d2d_async(dout, di, dep_bytes, ctx->stream)) return -1;
+    }
+
+    void *g = cml_ptr(p_guide), *cw = cml_ptr(p_channel_weights);
+    void *zm = cml_ptr(p_z_meas), *vm = cml_ptr(p_valid_mask);
+    const float sigma_safe = (sigma > 1e-12f) ? sigma : 1e-12f;
+    float inv_sigma2 = 1.0f / (sigma_safe * sigma_safe);
+
+    const uint32_t gx_full = static_cast<uint32_t>((hw64 + 255ull) / 256ull);
+    const uint64_t half_n0 = (hw64 + 1ull) >> 1;
+    const uint64_t half_n1 = hw64 >> 1;
+    const uint32_t gx_p0 = (half_n0 > 0ull) ? static_cast<uint32_t>((half_n0 + 255ull) / 256ull) : 0u;
+    const uint32_t gx_p1 = (half_n1 > 0ull) ? static_cast<uint32_t>((half_n1 + 255ull) / 256ull) : 0u;
+
+    uint32_t p0 = 0u;
+    uint32_t p1 = 1u;
+    void* cargs[]  = {&g, &cw, &cond_ptr, &C, &H, &W, &inv_sigma2, &min_cond};
+    void* rargs0[] = {&dout, &cond_ptr, &zm, &vm, &dout, &H, &W, &p0, &omega, &lambda_data, &env_abs, &env_quad};
+    void* rargs1[] = {&dout, &cond_ptr, &zm, &vm, &dout, &H, &W, &p1, &omega, &lambda_data, &env_abs, &env_quad};
+
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_aniso_depth_cond, gx_full, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, cargs)) {
+        return -1;
+    }
+    for (uint32_t it = 0u; it < iters; ++it) {
+        if (gx_p0 > 0u) {
+            if (!ctx->gpu->launch(ctx->k_aniso_depth_rbsor, gx_p0, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, rargs0)) {
+                return -1;
+            }
+        }
+        if (gx_p1 > 0u) {
+            if (!ctx->gpu->launch(ctx->k_aniso_depth_rbsor, gx_p1, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, rargs1)) {
+                return -1;
+            }
+        }
+    }
+    return cml_end_sync(ctx, sync) ? 0 : -1;
+}
+
+HS_EXPORT int cml_depth_normals_f32(
+    void* handle,
+    uint64_t p_depth, uint64_t p_out_normals,
+    uint32_t B, uint32_t H, uint32_t W,
+    float fx, float fy, float z_min, int sync)
+{
+    auto* ctx = static_cast<ChronoMLCtx*>(handle);
+    if (!ctx || !ctx->k_depth_normals || !p_depth || !p_out_normals ||
+        B == 0u || H == 0u || W == 0u) {
+        return -1;
+    }
+    const uint64_t hw64 = static_cast<uint64_t>(H) * static_cast<uint64_t>(W);
+    if (hw64 == 0ull || hw64 > 0x7FFFFFFFull) return -1;
+    const uint32_t gx = static_cast<uint32_t>((hw64 + 255ull) / 256ull);
+    void *d = cml_ptr(p_depth), *on = cml_ptr(p_out_normals);
+    void* args[] = {&d, &on, &H, &W, &fx, &fy, &z_min};
+    cml_begin_time(ctx, sync != 0);
+    if (!ctx->gpu->launch(ctx->k_depth_normals, gx, B, 1u, 256u, 1u, 1u, 0u, ctx->stream, args)) {
+        return -1;
+    }
     return cml_end_sync(ctx, sync) ? 0 : -1;
 }

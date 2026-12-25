@@ -1,6 +1,6 @@
 // metal/gpu_ml_ops.metal — Chrono v4.2.3 General-Purpose Single-Pass ML/AI Kernels (Apple Metal 3/4)
 //
-// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (23 kernels).
+// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (30 kernels).
 // Zero C++ lambdas, zero FP64 types, <= 32 KB threadgroup memory!
 
 #include "chrono_metal_common.h"
@@ -15,10 +15,10 @@ inline float cml_block_reduce_sum_256_mtl(float v, threadgroup float* smem, uint
     if (wid32 == 0u) {
         tot = (lane32 < 8u) ? smem[lane32] : 0.0f;
         tot = simd_sum(tot);
-        if (lane32 == 0u) smem[0] = tot;
+        if (lane32 == 0u) smem[8] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return smem[0];
+    return smem[8];
 }
 
 inline float cml_apply_act_mtl(float x, uint mode) {
@@ -82,7 +82,7 @@ kernel void chrono_ml_residual_rmsnorm_f32(
 
     if (tg_id >= M) return;
     const ulong base = static_cast<ulong>(tg_id) * static_cast<ulong>(D);
-    threadgroup float smem[8];
+    threadgroup float smem[9];
 
     if (D <= 1024u) {
         float reg[4];
@@ -181,7 +181,7 @@ kernel void chrono_ml_residual_layernorm_f32(
 
     if (tg_id >= M) return;
     const ulong base = static_cast<ulong>(tg_id) * static_cast<ulong>(D);
-    threadgroup float smem[8];
+    threadgroup float smem[9];
 
     if (D <= 1024u) {
         float reg[4];
@@ -359,7 +359,7 @@ kernel void chrono_ml_fused_dwconv1d_ln_f32(
     const uint t = bt - b * T;
     const ulong seq_base = static_cast<ulong>(b) * static_cast<ulong>(T) * static_cast<ulong>(C);
     const ulong out_base = seq_base + static_cast<ulong>(t) * static_cast<ulong>(C);
-    threadgroup float smem[8];
+    threadgroup float smem[9];
 
     if (C <= 1024u) {
         float reg[4];
@@ -433,7 +433,7 @@ kernel void chrono_ml_fused_dwconv1d_ln_f32(
     }
 }
 
-// 6. Single-Pass Flash-Style Online Softmax Attention Pooling
+// 6. Single-Pass Flash-Style Online Softmax Attention Pooling (C <= 128: 8-warp parallel T-stride, 1 barrier!)
 kernel void chrono_ml_attention_pool_f32(
     const device float* x     [[buffer(0)]],
     const device float* query [[buffer(1)]],
@@ -448,7 +448,84 @@ kernel void chrono_ml_attention_pool_f32(
     if (b >= B || T == 0u || C == 0u) return;
     const ulong seq_base = static_cast<ulong>(b) * static_cast<ulong>(T) * static_cast<ulong>(C);
     const ulong out_base = static_cast<ulong>(b) * static_cast<ulong>(C);
-    threadgroup float smem[8];
+
+    threadgroup float s_m[9];
+    threadgroup float s_l[8];
+    threadgroup float s_acc[8 * 128];
+
+    if (C <= 128u) {
+        const uint lane32 = tid & 31u;
+        const uint wid32  = tid >> 5;
+        float q_reg[4];
+        float acc_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = lane32 + j * 32u;
+            q_reg[j] = (c < C) ? query[c] : 0.0f;
+        }
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        for (uint t = wid32; t < T; t += 8u) {
+            const ulong row_off = seq_base + static_cast<ulong>(t) * static_cast<ulong>(C);
+            float xv[4];
+            float dot_part = 0.0f;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint c = lane32 + j * 32u;
+                if (c < C) {
+                    const float v = x[row_off + c];
+                    xv[j] = v;
+                    dot_part = fma(v, q_reg[j], dot_part);
+                } else {
+                    xv[j] = 0.0f;
+                }
+            }
+            const float score = simd_sum(dot_part) * scale;
+            if (t == wid32) {
+                m_max = score;
+                l_sum = 1.0f;
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc_reg[j] = xv[j];
+                }
+            } else {
+                const float m_new  = fmax(m_max, score);
+                const float alpha  = exp(m_max - m_new);
+                const float beta_w = exp(score - m_new);
+                l_sum = fma(l_sum, alpha, beta_w);
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc_reg[j] = fma(acc_reg[j], alpha, beta_w * xv[j]);
+                }
+                m_max = m_new;
+            }
+        }
+        if (lane32 == 0u) {
+            s_m[wid32] = m_max;
+            s_l[wid32] = l_sum;
+        }
+        const uint w_off = wid32 * 128u;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint c = lane32 + j * 32u;
+            if (c < C) {
+                s_acc[w_off + c] = acc_reg[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < C) {
+            const uint active_w = (T < 8u) ? T : 8u;
+            float m_global = s_m[0];
+            for (uint w = 1u; w < active_w; ++w) {
+                m_global = fmax(m_global, s_m[w]);
+            }
+            float l_global = 0.0f;
+            float acc_global = 0.0f;
+            for (uint w = 0u; w < active_w; ++w) {
+                const float sc = exp(s_m[w] - m_global);
+                l_global = fma(s_l[w], sc, l_global);
+                acc_global = fma(s_acc[w * 128u + tid], sc, acc_global);
+            }
+            out_y[out_base + tid] = (l_global > 0.0f) ? (acc_global / l_global) : 0.0f;
+        }
+        return;
+    }
 
     if (C <= 1024u) {
         float q_reg[4];
@@ -473,7 +550,7 @@ kernel void chrono_ml_attention_pool_f32(
                     xv[j] = 0.0f;
                 }
             }
-            float score = cml_block_reduce_sum_256_mtl(dot_part, smem, tid) * scale;
+            float score = cml_block_reduce_sum_256_mtl(dot_part, s_m, tid) * scale;
             float m_new = fmax(m_max, score);
             float alpha = exp(m_max - m_new);
             float beta_w = exp(score - m_new);
@@ -500,7 +577,7 @@ kernel void chrono_ml_attention_pool_f32(
         for (uint c = tid; c < C; c += 256u) {
             dot_part = fma(x[row_off + c], query[c], dot_part);
         }
-        float score = cml_block_reduce_sum_256_mtl(dot_part, smem, tid) * scale;
+        float score = cml_block_reduce_sum_256_mtl(dot_part, s_m, tid) * scale;
         float m_new = fmax(m_max, score);
         float alpha = exp(m_max - m_new);
         float beta_w = exp(score - m_new);
@@ -628,7 +705,7 @@ kernel void chrono_ml_scale_orient_1pass_f32(
     if (row >= R || C == 0u) return;
     const ulong base = static_cast<ulong>(row) * static_cast<ulong>(C);
     const float inv_c = 1.0f / static_cast<float>(C);
-    threadgroup float smem[8];
+    threadgroup float smem[9];
 
     if (C <= 1024u) {
         float reg[4];
@@ -1558,4 +1635,786 @@ kernel void chrono_ml_wave32_gemv_f32(
             Y[static_cast<ulong>(m) * static_cast<ulong>(N) + static_cast<ulong>(n)] = val;
         }
     }
+}
+
+inline uint cml_f32_to_ordered_u32_mtl(float f, bool largest) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return 0xFFFFFFFFu;
+    }
+    if (u == 0x80000000u) {
+        u = 0u;
+    }
+    const uint mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    const uint asc = u ^ mask;
+    return largest ? (~asc) : asc;
+}
+
+// 24. Fused 1-Pass RGB-D / VLM ViT Patchify + Projection + Optional LayerNorm (4,128 B TG mem)
+kernel void chrono_ml_fused_rgbd_patch_norm_f32(
+    const device uchar* rgb_u8        [[buffer(0)]],
+    const device float* depth_f32     [[buffer(1)]],
+    const device float* patch_weight  [[buffer(2)]],
+    const device float* patch_bias    [[buffer(3)]],
+    const device float* ln_gamma      [[buffer(4)]],
+    const device float* ln_beta       [[buffer(5)]],
+    const device float* norm_stats    [[buffer(6)]],
+    device float*       out_tokens    [[buffer(7)]],
+    constant uint&      B             [[buffer(8)]],
+    constant uint&      H             [[buffer(9)]],
+    constant uint&      W             [[buffer(10)]],
+    constant uint&      P             [[buffer(11)]],
+    constant uint&      D_out         [[buffer(12)]],
+    constant uint&      flags         [[buffer(13)]],
+    constant float&     eps           [[buffer(14)]],
+    constant float&     inv_depth_max [[buffer(15)]],
+    uint tok_id [[threadgroup_position_in_grid]],
+    uint tid    [[thread_index_in_threadgroup]])
+{
+    if (!rgb_u8 || !out_tokens || B == 0u || P == 0u || P > 16u || H < P || W < P || D_out == 0u) return;
+    const uint grid_h = H / P;
+    const uint grid_w = W / P;
+    const uint n_patches = grid_h * grid_w;
+    if (tok_id >= B * n_patches) return;
+
+    const uint lane32 = tid & 31u;
+    const uint wid32  = tid >> 5;
+    const uint b = tok_id / n_patches;
+    const uint rem = tok_id - b * n_patches;
+    const uint py_blk = rem / grid_w;
+    const uint px_blk = rem - py_blk * grid_w;
+    const uint y0 = py_blk * P;
+    const uint x0 = px_blk * P;
+
+    const bool has_depth = (depth_f32 != nullptr);
+    const uint C_in = has_depth ? 4u : 3u;
+    const uint pp = P * P;
+    const uint patch_dim = C_in * pp;
+    const bool do_ln = (flags & 1u) != 0u;
+    const bool hwc_layout = (flags & 2u) != 0u;
+
+    threadgroup float4 s_patch4[256];
+    threadgroup float* s_patch = reinterpret_cast<threadgroup float*>(s_patch4);
+    threadgroup float s_red[9];
+
+    if (tid < pp) {
+        const uint py = tid / P;
+        const uint px = tid - py * P;
+        const uint y = y0 + py;
+        const uint x = x0 + px;
+        const ulong pix_idx = (static_cast<ulong>(b) * static_cast<ulong>(H) + static_cast<ulong>(y))
+                            * static_cast<ulong>(W) + static_cast<ulong>(x);
+        const ulong rgb_off = pix_idx * 3ul;
+        const float kInv255 = 1.0f / 255.0f;
+        float r  = static_cast<float>(rgb_u8[rgb_off])       * kInv255;
+        float g  = static_cast<float>(rgb_u8[rgb_off + 1ul]) * kInv255;
+        float bl = static_cast<float>(rgb_u8[rgb_off + 2ul]) * kInv255;
+        if (norm_stats) {
+            r  = (r  - norm_stats[0]) * norm_stats[3];
+            g  = (g  - norm_stats[1]) * norm_stats[4];
+            bl = (bl - norm_stats[2]) * norm_stats[5];
+        }
+        float d = 0.0f;
+        if (has_depth) {
+            const float raw_d = depth_f32[pix_idx];
+            if (isfinite(raw_d)) {
+                d = (inv_depth_max > 0.0f) ? clamp(raw_d * inv_depth_max, 0.0f, 1.0f) : raw_d;
+            }
+        }
+        if (hwc_layout) {
+            const uint pbase = tid * C_in;
+            s_patch[pbase]      = r;
+            s_patch[pbase + 1u] = g;
+            s_patch[pbase + 2u] = bl;
+            if (has_depth) s_patch[pbase + 3u] = d;
+        } else {
+            s_patch[tid]           = r;
+            s_patch[pp + tid]      = g;
+            s_patch[2u * pp + tid] = bl;
+            if (has_depth) s_patch[3u * pp + tid] = d;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong out_base = static_cast<ulong>(tok_id) * static_cast<ulong>(D_out);
+    const float inv_d = 1.0f / static_cast<float>(D_out);
+    const uint pd4 = patch_dim >> 2;
+    const bool vec4_w = (patch_weight != nullptr) && ((patch_dim & 3u) == 0u) && (pd4 > 0u);
+
+    if (D_out <= 1024u) {
+        float reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1 = 0.0f;
+        if (patch_weight) {
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint base_d = q * 256u + wid32 * 32u;
+                if (base_d < D_out) {
+                    const uint rem_d = D_out - base_d;
+                    const uint n_valid = (rem_d < 32u) ? rem_d : 32u;
+                    uint owner = 0u;
+                    if (vec4_w) {
+                        for (; owner + 3u < n_valid; owner += 4u) {
+                            const uint d0 = base_d + owner;
+                            const device float4* w0 = reinterpret_cast<const device float4*>(patch_weight + static_cast<ulong>(d0)      * static_cast<ulong>(patch_dim));
+                            const device float4* w1 = reinterpret_cast<const device float4*>(patch_weight + static_cast<ulong>(d0 + 1u) * static_cast<ulong>(patch_dim));
+                            const device float4* w2 = reinterpret_cast<const device float4*>(patch_weight + static_cast<ulong>(d0 + 2u) * static_cast<ulong>(patch_dim));
+                            const device float4* w3 = reinterpret_cast<const device float4*>(patch_weight + static_cast<ulong>(d0 + 3u) * static_cast<ulong>(patch_dim));
+                            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                            for (uint i = lane32; i < pd4; i += 32u) {
+                                const float4 p4 = s_patch4[i];
+                                const float4 v0 = w0[i];
+                                a0 = fma(p4.x, v0.x, a0);
+                                a0 = fma(p4.y, v0.y, a0);
+                                a0 = fma(p4.z, v0.z, a0);
+                                a0 = fma(p4.w, v0.w, a0);
+                                const float4 v1 = w1[i];
+                                a1 = fma(p4.x, v1.x, a1);
+                                a1 = fma(p4.y, v1.y, a1);
+                                a1 = fma(p4.z, v1.z, a1);
+                                a1 = fma(p4.w, v1.w, a1);
+                                const float4 v2 = w2[i];
+                                a2 = fma(p4.x, v2.x, a2);
+                                a2 = fma(p4.y, v2.y, a2);
+                                a2 = fma(p4.z, v2.z, a2);
+                                a2 = fma(p4.w, v2.w, a2);
+                                const float4 v3 = w3[i];
+                                a3 = fma(p4.x, v3.x, a3);
+                                a3 = fma(p4.y, v3.y, a3);
+                                a3 = fma(p4.z, v3.z, a3);
+                                a3 = fma(p4.w, v3.w, a3);
+                            }
+                            const float r0 = simd_sum(a0) + (patch_bias ? patch_bias[d0]      : 0.0f);
+                            const float r1 = simd_sum(a1) + (patch_bias ? patch_bias[d0 + 1u] : 0.0f);
+                            const float r2 = simd_sum(a2) + (patch_bias ? patch_bias[d0 + 2u] : 0.0f);
+                            const float r3 = simd_sum(a3) + (patch_bias ? patch_bias[d0 + 3u] : 0.0f);
+                            if (lane32 == owner)      { reg[q] = r0; s1 += r0; }
+                            if (lane32 == owner + 1u) { reg[q] = r1; s1 += r1; }
+                            if (lane32 == owner + 2u) { reg[q] = r2; s1 += r2; }
+                            if (lane32 == owner + 3u) { reg[q] = r3; s1 += r3; }
+                        }
+                    }
+                    for (; owner < n_valid; ++owner) {
+                        const uint d_idx = base_d + owner;
+                        const device float* w_row = patch_weight + static_cast<ulong>(d_idx) * static_cast<ulong>(patch_dim);
+                        float acc = 0.0f;
+                        for (uint i = lane32; i < patch_dim; i += 32u) {
+                            acc = fma(s_patch[i], w_row[i], acc);
+                        }
+                        const float val = simd_sum(acc) + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                        if (lane32 == owner) {
+                            reg[q] = val;
+                            s1 += val;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float val = ((d_idx < patch_dim) ? s_patch[d_idx] : 0.0f)
+                                    + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                    reg[q] = val;
+                    s1 += val;
+                }
+            }
+        }
+
+        if (do_ln) {
+            const float mean = cml_block_reduce_sum_256_mtl(s1, s_red, tid) * inv_d;
+            float s2 = 0.0f;
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float diff = reg[q] - mean;
+                    reg[q] = diff;
+                    s2 = fma(diff, diff, s2);
+                }
+            }
+            const float inv_std = rsqrt(cml_block_reduce_sum_256_mtl(s2, s_red, tid) * inv_d + eps);
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    const float g = ln_gamma ? ln_gamma[d_idx] : 1.0f;
+                    const float bb = ln_beta ? ln_beta[d_idx] : 0.0f;
+                    out_tokens[out_base + d_idx] = fma(reg[q] * inv_std, g, bb);
+                }
+            }
+        } else {
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint d_idx = q * 256u + tid;
+                if (d_idx < D_out) {
+                    out_tokens[out_base + d_idx] = reg[q];
+                }
+            }
+        }
+        return;
+    }
+
+    float s1 = 0.0f;
+    if (patch_weight) {
+        for (uint d_blk = 0u; d_blk < D_out; d_blk += 256u) {
+            const uint base_d = d_blk + wid32 * 32u;
+            if (base_d < D_out) {
+                const uint rem_d = D_out - base_d;
+                const uint n_valid = (rem_d < 32u) ? rem_d : 32u;
+                for (uint owner = 0u; owner < n_valid; ++owner) {
+                    const uint d_idx = base_d + owner;
+                    const device float* w_row = patch_weight + static_cast<ulong>(d_idx) * static_cast<ulong>(patch_dim);
+                    float acc = 0.0f;
+                    for (uint i = lane32; i < patch_dim; i += 32u) {
+                        acc = fma(s_patch[i], w_row[i], acc);
+                    }
+                    const float val = simd_sum(acc) + (patch_bias ? patch_bias[d_idx] : 0.0f);
+                    if (lane32 == owner) {
+                        out_tokens[out_base + d_idx] = val;
+                        s1 += val;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float val = ((d_idx < patch_dim) ? s_patch[d_idx] : 0.0f)
+                            + (patch_bias ? patch_bias[d_idx] : 0.0f);
+            out_tokens[out_base + d_idx] = val;
+            s1 += val;
+        }
+    }
+    if (do_ln) {
+        const float mean = cml_block_reduce_sum_256_mtl(s1, s_red, tid) * inv_d;
+        float s2 = 0.0f;
+        for (uint d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float diff = out_tokens[out_base + d_idx] - mean;
+            s2 = fma(diff, diff, s2);
+        }
+        const float inv_std = rsqrt(cml_block_reduce_sum_256_mtl(s2, s_red, tid) * inv_d + eps);
+        for (uint d_idx = tid; d_idx < D_out; d_idx += 256u) {
+            const float diff = out_tokens[out_base + d_idx] - mean;
+            const float g = ln_gamma ? ln_gamma[d_idx] : 1.0f;
+            const float bb = ln_beta ? ln_beta[d_idx] : 0.0f;
+            out_tokens[out_base + d_idx] = fma(diff * inv_std, g, bb);
+        }
+    }
+}
+
+// 25. Multi-CTA Arbitrary-Length O(log N) Blelloch Block Exclusive Prefix Scan (4 KB TG mem)
+kernel void chrono_ml_prefix_scan_block_u32(
+    const device uint* in_vals    [[buffer(0)]],
+    device uint*       out_prefix [[buffer(1)]],
+    device uint*       block_sums [[buffer(2)]],
+    constant uint&     N          [[buffer(3)]],
+    uint blk [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s_data[1024];
+
+    const ulong base = static_cast<ulong>(blk) * 1024ul;
+    const ulong i0 = base + static_cast<ulong>(tid);
+    const ulong i1 = base + static_cast<ulong>(tid + 512u);
+    const ulong n64 = static_cast<ulong>(N);
+
+    s_data[tid]        = (in_vals && i0 < n64) ? in_vals[i0] : 0u;
+    s_data[tid + 512u] = (in_vals && i1 < n64) ? in_vals[i1] : 0u;
+
+    uint offset = 1u;
+    for (uint d = 512u; d > 0u; d >>= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < d) {
+            const uint ai = offset * (2u * tid + 1u) - 1u;
+            const uint bi = offset * (2u * tid + 2u) - 1u;
+            s_data[bi] += s_data[ai];
+        }
+        offset <<= 1u;
+    }
+
+    if (tid == 0u) {
+        if (block_sums) block_sums[blk] = s_data[1023u];
+        s_data[1023u] = 0u;
+    }
+
+    for (uint d = 1u; d < 1024u; d <<= 1u) {
+        offset >>= 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < d) {
+            const uint ai = offset * (2u * tid + 1u) - 1u;
+            const uint bi = offset * (2u * tid + 2u) - 1u;
+            const uint t = s_data[ai];
+            s_data[ai] = s_data[bi];
+            s_data[bi] += t;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (out_prefix) {
+        if (i0 < n64) out_prefix[i0] = s_data[tid];
+        if (i1 < n64) out_prefix[i1] = s_data[tid + 512u];
+    }
+}
+
+// 26. Multi-CTA Arbitrary-Length O(log N) Prefix Scan Block-Offset Propagate (0 B TG mem)
+kernel void chrono_ml_prefix_scan_add_u32(
+    device uint*       out_prefix    [[buffer(0)]],
+    const device uint* block_offsets [[buffer(1)]],
+    const device uint* block_sums    [[buffer(2)]],
+    device uint*       out_total     [[buffer(3)]],
+    constant uint&     N             [[buffer(4)]],
+    constant uint&     num_blocks    [[buffer(5)]],
+    uint blk [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (blk >= num_blocks) return;
+    const uint off = block_offsets ? block_offsets[blk] : 0u;
+    if (out_prefix && off != 0u) {
+        const ulong base = static_cast<ulong>(blk) * 1024ul;
+        const ulong n64 = static_cast<ulong>(N);
+        for (uint k = 0u; k < 4u; ++k) {
+            const ulong idx = base + static_cast<ulong>(tid + k * 256u);
+            if (idx < n64) {
+                out_prefix[idx] += off;
+            }
+        }
+    }
+    if (out_total && (blk + 1u == num_blocks) && tid == 0u) {
+        out_total[0] = off + (block_sums ? block_sums[blk] : 0u);
+    }
+}
+
+// 27. Single-Kernel Batched O(N) Radix Top-K / Elite Select (1,088 B TG mem, 0 DRAM scratch)
+kernel void chrono_ml_radix_topk_batched_f32(
+    const device float* scores   [[buffer(0)]],
+    device float*       out_vals [[buffer(1)]],
+    device int*         out_idx  [[buffer(2)]],
+    constant uint&      B        [[buffer(3)]],
+    constant uint&      N        [[buffer(4)]],
+    constant uint&      K        [[buffer(5)]],
+    constant uint&      flags    [[buffer(6)]],
+    uint b   [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    if (!scores || b >= B || N == 0u || K == 0u) return;
+
+    const uint lane32 = tid & 31u;
+    const uint wid32  = tid >> 5;
+    const uint eff_K = (K < N) ? K : N;
+    const bool largest = (flags & 1u) != 0u;
+    const bool want_sorted = (flags & 2u) != 0u;
+
+    const device float* row_scores = scores + static_cast<ulong>(b) * static_cast<ulong>(N);
+    device float*       row_vals   = out_vals ? (out_vals + static_cast<ulong>(b) * static_cast<ulong>(K)) : nullptr;
+    device int*         row_idx    = out_idx  ? (out_idx  + static_cast<ulong>(b) * static_cast<ulong>(K)) : nullptr;
+
+    threadgroup atomic_uint s_hist[256];
+    threadgroup uint        s_warp[8];
+    threadgroup uint        s_meta[4];
+
+    uint prefix_val  = 0u;
+    uint prefix_mask = 0u;
+    uint rem_k       = eff_K;
+
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < N; i += 256u) {
+            const uint key = cml_f32_to_ordered_u32_mtl(row_scores[i], largest);
+            if ((key & prefix_mask) == prefix_val) {
+                const uint dig = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&s_hist[dig], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint cnt = atomic_load_explicit(&s_hist[tid], memory_order_relaxed);
+        uint inc = cnt;
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            const uint prev = simd_shuffle_up(inc, static_cast<ushort>(off));
+            if (lane32 >= off) inc += prev;
+        }
+        if (lane32 == 31u) s_warp[wid32] = inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (wid32 == 0u) {
+            uint w = (lane32 < 8u) ? s_warp[lane32] : 0u;
+            for (uint off = 1u; off < 8u; off <<= 1u) {
+                const uint prev = simd_shuffle_up(w, static_cast<ushort>(off));
+                if (lane32 >= off) w += prev;
+            }
+            if (lane32 < 8u) s_warp[lane32] = w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint warp_off = (wid32 == 0u) ? 0u : s_warp[wid32 - 1u];
+        const uint exc = (inc - cnt) + warp_off;
+        const uint tot = inc + warp_off;
+        if (exc < rem_k && rem_k <= tot) {
+            s_meta[0] = tid;
+            s_meta[1] = rem_k - exc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint win_dig = s_meta[0];
+        rem_k = s_meta[1];
+        prefix_val  |= (win_dig << shift);
+        prefix_mask |= (0xFFu << shift);
+    }
+
+    const uint kth_key = prefix_val;
+    const uint lane_lt_mask = (1u << lane32) - 1u;
+    uint out_cursor = 0u;
+
+    for (uint phase = 0u; phase < 2u; ++phase) {
+        if (out_cursor >= eff_K) break;
+        for (uint i0 = 0u; i0 < N && out_cursor < eff_K; i0 += 256u) {
+            const uint i = i0 + tid;
+            bool take = false;
+            float val = 0.0f;
+            if (i < N) {
+                val = row_scores[i];
+                const uint key = cml_f32_to_ordered_u32_mtl(val, largest);
+                take = (phase == 0u) ? (key < kth_key) : (key == kth_key);
+            }
+            const uint bm = hs_wave_ballot_u32(take);
+            const uint lane_off = popcount(bm & lane_lt_mask);
+            const uint w_cnt = popcount(bm);
+            if (lane32 == 0u) s_warp[wid32] = w_cnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (wid32 == 0u) {
+                uint w = (lane32 < 8u) ? s_warp[lane32] : 0u;
+                for (uint off = 1u; off < 8u; off <<= 1u) {
+                    const uint prev = simd_shuffle_up(w, static_cast<ushort>(off));
+                    if (lane32 >= off) w += prev;
+                }
+                if (lane32 < 8u) s_warp[lane32] = w;
+                if (lane32 == 7u) s_meta[2] = w;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint tile_cnt = s_meta[2];
+            if (take) {
+                const uint pos = out_cursor + ((wid32 == 0u) ? 0u : s_warp[wid32 - 1u]) + lane_off;
+                if (pos < eff_K) {
+                    if (row_vals) row_vals[pos] = val;
+                    if (row_idx)  row_idx[pos]  = static_cast<int>(i);
+                }
+            }
+            out_cursor += tile_cnt;
+        }
+    }
+
+    if (want_sorted && eff_K > 1u) {
+        uint p2 = 1u;
+        while (p2 < eff_K) p2 <<= 1u;
+        for (uint p = 1u; p < p2; p <<= 1u) {
+            const uint blk_mask = (p >= 0x80000000u) ? 0u : ~((p << 1) - 1u);
+            for (uint k = p; k > 0u; k >>= 1u) {
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                for (uint a = tid; a < p2; a += 256u) {
+                    const bool is_left = (k == p) ? ((a & p) == 0u) : ((a & k) != 0u);
+                    if (!is_left) continue;
+                    const uint bi = a + k;
+                    if (bi >= eff_K) continue;
+                    if ((a & blk_mask) != (bi & blk_mask)) continue;
+
+                    const int ia = row_idx ? row_idx[a] : static_cast<int>(a);
+                    const int ib = row_idx ? row_idx[bi] : static_cast<int>(bi);
+                    const float va = row_vals ? row_vals[a] : row_scores[ia];
+                    const float vb = row_vals ? row_vals[bi] : row_scores[ib];
+                    const uint ka = cml_f32_to_ordered_u32_mtl(va, largest);
+                    const uint kb = cml_f32_to_ordered_u32_mtl(vb, largest);
+                    if ((ka > kb) || (ka == kb && ia > ib)) {
+                        if (row_vals) {
+                            row_vals[a]  = vb;
+                            row_vals[bi] = va;
+                        }
+                        if (row_idx) {
+                            row_idx[a]  = ib;
+                            row_idx[bi] = ia;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 28. O(HW) 4-Neighbor Anisotropic Perona-Malik Edge Conductivities (0 B TG mem, ABI: "PPPUUUUU")
+kernel void chrono_ml_aniso_depth_cond_f32(
+    const device float* guide           [[buffer(0)]],
+    const device float* channel_weights [[buffer(1)]],
+    device float*       out_cond        [[buffer(2)]],
+    constant uint&      C               [[buffer(3)]],
+    constant uint&      H               [[buffer(4)]],
+    constant uint&      W               [[buffer(5)]],
+    constant float&     inv_sigma2      [[buffer(6)]],
+    constant float&     min_cond        [[buffer(7)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (!guide || !out_cond || C == 0u || H == 0u || W == 0u) return;
+    const uint hw32 = H * W;
+    const uint idx = tg_pos.x * 256u + tid;
+    if (idx >= hw32) return;
+
+    const uint y = idx / W;
+    const uint x = idx - y * W;
+    const bool has_n = (y > 0u);
+    const bool has_s = (y + 1u < H);
+    const bool has_e = (x + 1u < W);
+    const bool has_w = (x > 0u);
+
+    const uint idx_n = has_n ? (idx - W)  : idx;
+    const uint idx_s = has_s ? (idx + W)  : idx;
+    const uint idx_e = has_e ? (idx + 1u) : idx;
+    const uint idx_w = has_w ? (idx - 1u) : idx;
+
+    const ulong hw = static_cast<ulong>(hw32);
+    const ulong b = static_cast<ulong>(tg_pos.y);
+    const device float* g_base = guide + b * static_cast<ulong>(C) * hw;
+    device float*       c_out  = out_cond + b * 4ul * hw;
+
+    float dN = 0.0f;
+    float dS = 0.0f;
+    float dE = 0.0f;
+    float dW = 0.0f;
+
+    if (channel_weights) {
+        for (uint c = 0u; c < C; ++c) {
+            const device float* g_c = g_base + static_cast<ulong>(c) * hw;
+            const float wc = channel_weights[c];
+            const float v0 = g_c[idx];
+            const float dn = g_c[idx_n] - v0;
+            const float ds = g_c[idx_s] - v0;
+            const float de = g_c[idx_e] - v0;
+            const float dw = g_c[idx_w] - v0;
+            dN = fma(dn * dn, wc, dN);
+            dS = fma(ds * ds, wc, dS);
+            dE = fma(de * de, wc, dE);
+            dW = fma(dw * dw, wc, dW);
+        }
+    } else {
+        for (uint c = 0u; c < C; ++c) {
+            const device float* g_c = g_base + static_cast<ulong>(c) * hw;
+            const float v0 = g_c[idx];
+            const float dn = g_c[idx_n] - v0;
+            const float ds = g_c[idx_s] - v0;
+            const float de = g_c[idx_e] - v0;
+            const float dw = g_c[idx_w] - v0;
+            dN = fma(dn, dn, dN);
+            dS = fma(ds, ds, dS);
+            dE = fma(de, de, dE);
+            dW = fma(dw, dw, dW);
+        }
+    }
+
+    const float floor_c = fmax(min_cond, 0.0f);
+    const float neg_inv_s2 = -inv_sigma2;
+    c_out[idx]            = has_n ? fmax(exp(dN * neg_inv_s2), floor_c) : 0.0f;
+    c_out[hw + idx]       = has_s ? fmax(exp(dS * neg_inv_s2), floor_c) : 0.0f;
+    c_out[2ul * hw + idx] = has_e ? fmax(exp(dE * neg_inv_s2), floor_c) : 0.0f;
+    c_out[3ul * hw + idx] = has_w ? fmax(exp(dW * neg_inv_s2), floor_c) : 0.0f;
+}
+
+// 29. O(HW) Checkerboard Red-Black SOR Anisotropic Depth Diffusion Step (0 B TG mem, ABI: "PPPPPUUUUUUU")
+kernel void chrono_ml_aniso_depth_rbsor_f32(
+    const device float* depth_in    [[buffer(0)]],
+    const device float* cond        [[buffer(1)]],
+    const device float* z_meas      [[buffer(2)]],
+    const device float* valid_mask  [[buffer(3)]],
+    device float*       depth_out   [[buffer(4)]],
+    constant uint&      H           [[buffer(5)]],
+    constant uint&      W           [[buffer(6)]],
+    constant uint&      parity      [[buffer(7)]],
+    constant float&     omega       [[buffer(8)]],
+    constant float&     lambda_data [[buffer(9)]],
+    constant float&     env_abs     [[buffer(10)]],
+    constant float&     env_quad    [[buffer(11)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (!depth_in || !cond || !depth_out || H == 0u || W == 0u) return;
+    const uint hw32 = H * W;
+    const uint p = parity & 1u;
+    const uint tid32 = tg_pos.x * 256u + tid;
+    const ulong hw = static_cast<ulong>(hw32);
+    const ulong b = static_cast<ulong>(tg_pos.y);
+
+    const device float* d_in  = depth_in + b * hw;
+    device float*       d_out = depth_out + b * hw;
+    const device float* c_in  = cond + b * 4ul * hw;
+    const device float* zm_in = z_meas ? (z_meas + b * hw) : nullptr;
+    const device float* vm_in = valid_mask ? (valid_mask + b * hw) : nullptr;
+
+    uint idx = 0u;
+    uint y = 0u;
+    uint x = 0u;
+
+    const device float* dout_ro = depth_out;
+    const bool in_place = (dout_ro == depth_in);
+    if (in_place) {
+        if ((W & 1u) == 0u) {
+            const uint half_w = W >> 1;
+            const uint half_n = H * half_w;
+            if (tid32 >= half_n) return;
+            y = tid32 / half_w;
+            const uint k = tid32 - y * half_w;
+            x = (k << 1) + ((y ^ p) & 1u);
+            idx = y * W + x;
+        } else {
+            idx = (tid32 << 1) + p;
+            if (idx >= hw32) return;
+            y = idx / W;
+            x = idx - y * W;
+        }
+    } else {
+        if (tid32 >= hw32) return;
+        idx = tid32;
+        y = idx / W;
+        x = idx - y * W;
+        if (((y + x) & 1u) != p) {
+            d_out[idx] = d_in[idx];
+            return;
+        }
+    }
+
+    float num = 0.0f;
+    float den = 0.0f;
+    if (y > 0u) {
+        const float dn = d_in[idx - W];
+        if (isfinite(dn)) {
+            const float c = c_in[idx];
+            num = fma(c, dn, num);
+            den += c;
+        }
+    }
+    if (y + 1u < H) {
+        const float dn = d_in[idx + W];
+        if (isfinite(dn)) {
+            const float c = c_in[hw + idx];
+            num = fma(c, dn, num);
+            den += c;
+        }
+    }
+    if (x + 1u < W) {
+        const float dn = d_in[idx + 1u];
+        if (isfinite(dn)) {
+            const float c = c_in[2ul * hw + idx];
+            num = fma(c, dn, num);
+            den += c;
+        }
+    }
+    if (x > 0u) {
+        const float dn = d_in[idx - 1u];
+        if (isfinite(dn)) {
+            const float c = c_in[3ul * hw + idx];
+            num = fma(c, dn, num);
+            den += c;
+        }
+    }
+
+    float zm = 0.0f;
+    float vm = 1.0f;
+    bool z_ok = false;
+    if (zm_in) {
+        zm = zm_in[idx];
+        z_ok = isfinite(zm) && (zm > 0.0f);
+        if (vm_in) {
+            vm = fmax(vm_in[idx], 0.0f);
+        }
+        if (z_ok && vm > 0.0f && lambda_data > 0.0f) {
+            const float lam = lambda_data * vm;
+            num = fma(lam, zm, num);
+            den += lam;
+        }
+    }
+
+    const float d0 = d_in[idx];
+    const bool d0_ok = isfinite(d0);
+    float d_new = d0_ok ? d0 : 0.0f;
+    if (den > 1e-12f) {
+        const float d_gs = num / den;
+        d_new = d0_ok ? fma(omega, d_gs - d0, d0) : d_gs;
+    }
+
+    if (zm_in && z_ok && (vm_in == nullptr || vm >= 0.5f) && (env_abs > 0.0f || env_quad > 0.0f)) {
+        const float env = fmax(fma(env_quad, zm * zm, env_abs), 0.0f);
+        d_new = hs_clampf(d_new, zm - env, zm + env);
+    }
+
+    d_out[idx] = d_new;
+}
+
+// 30. O(HW) Outward Unit Pinhole Surface Normals from Metric Depth (0 B TG mem, ABI: "PPUUUUU")
+kernel void chrono_ml_depth_normals_f32(
+    const device float* depth       [[buffer(0)]],
+    device float*       out_normals [[buffer(1)]],
+    constant uint&      H           [[buffer(2)]],
+    constant uint&      W           [[buffer(3)]],
+    constant float&     fx          [[buffer(4)]],
+    constant float&     fy          [[buffer(5)]],
+    constant float&     z_min       [[buffer(6)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (!depth || !out_normals || H == 0u || W == 0u) return;
+    const uint hw32 = H * W;
+    const uint idx = tg_pos.x * 256u + tid;
+    if (idx >= hw32) return;
+
+    const ulong hw = static_cast<ulong>(hw32);
+    const ulong b = static_cast<ulong>(tg_pos.y);
+    const device float* d_in = depth + b * hw;
+    device float* n_out = out_normals + b * 3ul * hw;
+
+    const float z_floor = fmax(z_min, 0.0f);
+    const float z = d_in[idx];
+    if (!isfinite(z) || z <= z_floor) {
+        n_out[idx]            = 0.0f;
+        n_out[hw + idx]       = 0.0f;
+        n_out[2ul * hw + idx] = -1.0f;
+        return;
+    }
+
+    const uint y = idx / W;
+    const uint x = idx - y * W;
+
+    float gx = 0.0f;
+    {
+        const float zl = (x > 0u) ? d_in[idx - 1u] : 0.0f;
+        const float zr = (x + 1u < W) ? d_in[idx + 1u] : 0.0f;
+        const bool has_l = (x > 0u) && isfinite(zl) && (zl > z_floor);
+        const bool has_r = (x + 1u < W) && isfinite(zr) && (zr > z_floor);
+        if (has_l && has_r) {
+            gx = 0.5f * (zr - zl);
+        } else if (has_r) {
+            gx = zr - z;
+        } else if (has_l) {
+            gx = z - zl;
+        }
+    }
+
+    float gy = 0.0f;
+    {
+        const float zu = (y > 0u) ? d_in[idx - W] : 0.0f;
+        const float zd = (y + 1u < H) ? d_in[idx + W] : 0.0f;
+        const bool has_u = (y > 0u) && isfinite(zu) && (zu > z_floor);
+        const bool has_d = (y + 1u < H) && isfinite(zd) && (zd > z_floor);
+        if (has_u && has_d) {
+            gy = 0.5f * (zd - zu);
+        } else if (has_d) {
+            gy = zd - z;
+        } else if (has_u) {
+            gy = z - zu;
+        }
+    }
+
+    const float inv_z = 1.0f / z;
+    const float rx =  gx * fx * inv_z;
+    const float ry = -gy * fy * inv_z;
+    const float inv_norm = rsqrt(fma(rx, rx, fma(ry, ry, 1.0f)));
+
+    n_out[idx]            = rx * inv_norm;
+    n_out[hw + idx]       = ry * inv_norm;
+    n_out[2ul * hw + idx] = -inv_norm;
 }

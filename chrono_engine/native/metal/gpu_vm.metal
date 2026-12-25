@@ -6,15 +6,17 @@
 
 #include "chrono_metal_common.h"
 
-constant uint CVM_OP_HALT         = 0u;
-constant uint CVM_OP_RESIDUAL_ADD = 1u;
-constant uint CVM_OP_RMSNORM      = 2u;
-constant uint CVM_OP_LAYERNORM    = 3u;
-constant uint CVM_OP_BIAS_ACT     = 4u;
-constant uint CVM_OP_FWHT64       = 5u;
-constant uint CVM_OP_SCALE_ORIENT = 6u;
-constant uint CVM_OP_AXPBY        = 7u;
-constant uint CVM_OP_VEC_FMA      = 8u;
+constant uint CVM_OP_HALT             = 0u;
+constant uint CVM_OP_RESIDUAL_ADD     = 1u;
+constant uint CVM_OP_RMSNORM          = 2u;
+constant uint CVM_OP_LAYERNORM        = 3u;
+constant uint CVM_OP_BIAS_ACT         = 4u;
+constant uint CVM_OP_FWHT64           = 5u;
+constant uint CVM_OP_SCALE_ORIENT     = 6u;
+constant uint CVM_OP_AXPBY            = 7u;
+constant uint CVM_OP_VEC_FMA          = 8u;
+constant uint CVM_OP_LINEAR_SCAN_STEP = 9u;
+constant uint CVM_OP_WAVE32_GEMV      = 10u;
 
 constant uint CVM_NULL_OFF        = 0xFFFFFFFFu;
 constant uint CVM_HOIST_MAX_OPS   = 64u;
@@ -70,17 +72,39 @@ kernel void chrono_vm_execute_f32(
     const uint wid32  = tid >> 5;
 
     threadgroup float s_red[9];
+    threadgroup uint  s_hdr[2];
     threadgroup uint  s_prog[CVM_HOIST_MAX_OPS * 16u];
+    threadgroup float4 s_x4[256];
 
-    uint eff_ops = 0u;
-    uint max_M = 0u;
-    for (uint pc = 0u; pc < num_ops; ++pc) {
-        const uint op = ops_words[pc * 16u];
-        if (op == CVM_OP_HALT) break;
-        const uint om = ops_words[pc * 16u + 2u];
-        if (om > max_M) max_M = om;
-        eff_ops = pc + 1u;
+    if (tid < 32u) {
+        uint eff = num_ops;
+        uint l_max_M = 0u;
+        for (uint pc0 = 0u; pc0 < num_ops; pc0 += 32u) {
+            const uint pc = pc0 + lane32;
+            const bool valid = (pc < num_ops);
+            const uint op = valid ? ops_words[pc * 16u] : CVM_OP_HALT;
+            const uint halt_mask = hs_wave_ballot_u32(!valid || (op == CVM_OP_HALT));
+            if (halt_mask != 0u) {
+                const uint first_halt = ctz(halt_mask);
+                if (lane32 < first_halt) {
+                    const uint om = ops_words[pc * 16u + 2u];
+                    if (om > l_max_M) l_max_M = om;
+                }
+                eff = pc0 + first_halt;
+                break;
+            }
+            const uint om = ops_words[pc * 16u + 2u];
+            if (om > l_max_M) l_max_M = om;
+        }
+        l_max_M = simd_max(l_max_M);
+        if (lane32 == 0u) {
+            s_hdr[0] = eff;
+            s_hdr[1] = l_max_M;
+        }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint eff_ops = s_hdr[0];
+    const uint max_M   = s_hdr[1];
     if (eff_ops == 0u || max_M == 0u) {
         if (sync_scratch && tg_pos.x == 0u && tid == 0u) sync_scratch[0] = 0u;
         return;
@@ -401,6 +425,109 @@ kernel void chrono_vm_execute_f32(
                                 pout[col] = fma(pa[col], vb, vc);
                             }
                         }
+                        break;
+                    }
+
+                    case CVM_OP_LINEAR_SCAN_STEP: {
+                        if (off_a != CVM_NULL_OFF && (off_out != CVM_NULL_OFF || off_aux != CVM_NULL_OFF)) {
+                            const bool a_1d = (flags & 1u) != 0u;
+                            const bool b_1d = (flags & 2u) != 0u;
+                            const device float* pa = cvm_ptr_r_mtl(arena_base, off_a) + (a_1d ? 0ul : row_off);
+                            const device float* pb = (off_b != CVM_NULL_OFF)
+                                ? (cvm_ptr_r_mtl(arena_base, off_b) + (b_1d ? 0ul : row_off))
+                                : nullptr;
+                            const device float* ph = (off_c != CVM_NULL_OFF)
+                                ? (cvm_ptr_r_mtl(arena_base, off_c) + row_off)
+                                : nullptr;
+                            device float* pout = (off_out != CVM_NULL_OFF) ? (cvm_ptr_w_mtl(arena_base, off_out) + row_off) : nullptr;
+                            device float* paux = (off_aux != CVM_NULL_OFF) ? (cvm_ptr_w_mtl(arena_base, off_aux) + row_off) : nullptr;
+                            for (uint col = tid; col < op_D; col += 256u) {
+                                const float av = pa[col];
+                                const float bv = pb ? pb[col] : 0.0f;
+                                const float hv = ph ? ph[col] : 0.0f;
+                                const float hn = fma(av, hv, bv);
+                                if (pout) pout[col] = hn;
+                                if (paux) paux[col] = hn;
+                            }
+                        }
+                        break;
+                    }
+
+                    case CVM_OP_WAVE32_GEMV: {
+                        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                        if (off_a != CVM_NULL_OFF && off_b != CVM_NULL_OFF && off_out != CVM_NULL_OFF && param0 > 0u) {
+                            const uint K = param0;
+                            const uint act_mode = param1;
+                            const device float* px = cvm_ptr_r_mtl(arena_base, off_a) + static_cast<ulong>(row) * static_cast<ulong>(K);
+                            const device float* pw = cvm_ptr_r_mtl(arena_base, off_b);
+                            const device float* pb = (off_c != CVM_NULL_OFF) ? cvm_ptr_r_mtl(arena_base, off_c) : nullptr;
+                            device float* pout = cvm_ptr_w_mtl(arena_base, off_out) + row_off;
+                            const uint k4 = K >> 2;
+                            const bool w_vec4_ok = ((K & 3u) == 0u) && (k4 > 0u) && ((off_b & 15u) == 0u);
+                            if (K <= 1024u) {
+                                threadgroup float* s_x = reinterpret_cast<threadgroup float*>(s_x4);
+                                for (uint k = tid; k < K; k += 256u) {
+                                    s_x[k] = px[k];
+                                }
+                                threadgroup_barrier(mem_flags::mem_threadgroup);
+                                for (uint n = wid32; n < op_D; n += 8u) {
+                                    const device float* w_row = pw + static_cast<ulong>(n) * static_cast<ulong>(K);
+                                    float acc = 0.0f;
+                                    if (w_vec4_ok) {
+                                        const device float4* w4 = reinterpret_cast<const device float4*>(w_row);
+                                        for (uint i = lane32; i < k4; i += 32u) {
+                                            const float4 xv = s_x4[i];
+                                            const float4 wv = w4[i];
+                                            acc = fma(xv.x, wv.x, acc);
+                                            acc = fma(xv.y, wv.y, acc);
+                                            acc = fma(xv.z, wv.z, acc);
+                                            acc = fma(xv.w, wv.w, acc);
+                                        }
+                                    } else {
+                                        for (uint k = lane32; k < K; k += 32u) {
+                                            acc = fma(s_x[k], w_row[k], acc);
+                                        }
+                                    }
+                                    float val = simd_sum(acc) + (pb ? pb[n] : 0.0f);
+                                    if (lane32 == 0u) {
+                                        if (act_mode != 0xFFFFFFFFu) {
+                                            val = cvm_apply_act_mtl(val, act_mode);
+                                        }
+                                        pout[n] = val;
+                                    }
+                                }
+                            } else {
+                                const bool vec4_ok = w_vec4_ok && ((off_a & 15u) == 0u);
+                                for (uint n = wid32; n < op_D; n += 8u) {
+                                    const device float* w_row = pw + static_cast<ulong>(n) * static_cast<ulong>(K);
+                                    float acc = 0.0f;
+                                    if (vec4_ok) {
+                                        const device float4* x4 = reinterpret_cast<const device float4*>(px);
+                                        const device float4* w4 = reinterpret_cast<const device float4*>(w_row);
+                                        for (uint i = lane32; i < k4; i += 32u) {
+                                            const float4 xv = x4[i];
+                                            const float4 wv = w4[i];
+                                            acc = fma(xv.x, wv.x, acc);
+                                            acc = fma(xv.y, wv.y, acc);
+                                            acc = fma(xv.z, wv.z, acc);
+                                            acc = fma(xv.w, wv.w, acc);
+                                        }
+                                    } else {
+                                        for (uint k = lane32; k < K; k += 32u) {
+                                            acc = fma(px[k], w_row[k], acc);
+                                        }
+                                    }
+                                    float val = simd_sum(acc) + (pb ? pb[n] : 0.0f);
+                                    if (lane32 == 0u) {
+                                        if (act_mode != 0xFFFFFFFFu) {
+                                            val = cvm_apply_act_mtl(val, act_mode);
+                                        }
+                                        pout[n] = val;
+                                    }
+                                }
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                         break;
                     }
 

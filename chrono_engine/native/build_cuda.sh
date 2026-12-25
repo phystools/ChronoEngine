@@ -53,12 +53,16 @@ nvcc -x cu -std=c++17 --fatbin -O3 "${GENCODES[@]}" "$DIR/chrono_engine_all.gpu"
 p1=$!
 nvcc -x cu -std=c++17 --ptx -O3 -arch="$PTX_ARCH" "$DIR/chrono_engine_all.gpu" -o "$DIR/chrono_engine_all_cuda.ptx" &
 p2=$!
+nvcc -x cu -std=c++17 --fatbin -O3 "${GENCODES[@]}" "$DIR/gpu_blas.gpu" -o "$DIR/chrono_blas_cuda.fatbin" &
+p3=$!
+nvcc -x cu -std=c++17 --ptx -O3 -arch="$PTX_ARCH" "$DIR/gpu_blas.gpu" -o "$DIR/chrono_blas_cuda.ptx" &
+p4=$!
 g++ -shared -fPIC -O3 -march=native -std=c++20 -Wall -Wextra -Wno-unused-parameter \
     "$DIR/chrono_engine_host.cpp" -ldl -o "$DIR/libchrono_engine_host.so" &
-p3=$!
+p5=$!
 g++ -shared -fPIC -O3 -march=native -std=c++20 -Wall -Wextra -Wno-unused-parameter \
     "$DIR/chrono_dropin_shim.cpp" -ldl -o "$DIR/libchrono_dropin_shim.so" &
-p4=$!
+p6=$!
 
-wait $p1 $p2 $p3 $p4
+wait $p1 $p2 $p3 $p4 $p5 $p6
 echo "Linux CUDA ChronoEngine build complete."
