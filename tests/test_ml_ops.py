@@ -366,8 +366,8 @@ def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
 
 
 def test_v013_cpu_refs_and_exports() -> None:
-    """CPU-only verification of v0.1.4 exports & pure-NumPy references."""
-    assert chrono.__version__ == "0.1.4"
+    """CPU-only verification of v0.2.0+ exports & pure-NumPy references."""
+    assert tuple(int(p) for p in chrono.__version__.split(".")[:3]) >= (0, 2, 0)
     assert hasattr(chrono, "WddmVramBudgetReport")
     assert callable(chrono.check_wddm_vram_budget)
     assert callable(chrono.safe_cuda_available)
