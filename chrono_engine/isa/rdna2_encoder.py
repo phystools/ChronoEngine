@@ -481,6 +481,10 @@ class Rdna2Assembler:
         """Reciprocal square root `1.0 / sqrt(src0)` (`v_rsq_f32_e32`)."""
         self._vop1(0x2E, vdst, src0)
 
+    def v_sqrt_f32(self, vdst: int, src0: int) -> None:
+        """Hardware square root `sqrt(src0)` (`v_sqrt_f32_e32`, verified vs hiprtc gfx1032)."""
+        self._vop1(0x33, vdst, src0)
+
     def v_sin_f32(self, vdst: int, src0: int) -> None:
         """Hardware sine `sin(2*pi*src0)` (`v_sin_f32_e32`, verified vs hiprtc gfx1032)."""
         self._vop1(0x35, vdst, src0)

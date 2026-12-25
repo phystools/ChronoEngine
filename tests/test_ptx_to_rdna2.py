@@ -1459,3 +1459,141 @@ def test_vector_load_fallbacks_b8_and_2d_laneid_live_rx6800s(tmp_path: Path) -> 
         got_l = runner.download(do_l, (64,), np.uint32)
         assert np.array_equal(got_l, np.arange(64, dtype=np.uint32) & 31)
 
+
+def test_v014_abs_sqrt_div_u64_imm_and_semicolon_live_rx6800s(tmp_path: Path) -> None:
+    """Verify abs.f32, sqrt.approx.f32 (incl. sqrt(0)=0), div.approx.f32, add.u64 imm, and `;` multi-stmt lines."""
+    ptx = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_v014_geom_ops(
+        .param .u64 p_in,
+        .param .u64 p_out,
+        .param .u32 p_n
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<4>;
+        .reg .u64 %rd<6>;
+        .reg .f32 %f<8>;
+        ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [p_n];
+        mov.u32 %r1, %tid.x;
+        setp.ge.u32 %p0, %r1, %r0;
+        @%p0 bra L_END;
+        mul.wide.u32 %rd2, %r1, 8;
+        add.u64 %rd3, %rd0, %rd2;
+        ld.global.f32 %f0, [%rd3];
+        add.u64 %rd4, %rd3, 4;
+        ld.global.f32 %f1, [%rd4];
+        abs.f32 %f2, %f0; sqrt.approx.f32 %f3, %f2; div.approx.f32 %f4, %f3, %f1;
+        mul.wide.u32 %rd5, %r1, 4;
+        add.u64 %rd5, %rd1, %rd5;
+        st.global.f32 [%rd5], %f4;
+    L_END:
+        ret;
+    }
+    """
+    blob = translate_ptx_to_rdna2_hsaco(ptx, arch="gfx1032", block_size=64)
+    _audit_blob_zero_spill(tmp_path, "v014_geom_ops.hsaco", blob)
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    n = 32
+    pairs = np.empty((n, 2), dtype=np.float32)
+    pairs[:, 0] = np.linspace(-9.0, 16.0, n, dtype=np.float32)
+    pairs[0, 0] = 0.0
+    pairs[1, 0] = -0.0
+    pairs[:, 1] = np.linspace(1.0, 4.0, n, dtype=np.float32)
+    ref = np.sqrt(np.abs(pairs[:, 0])) / pairs[:, 1]
+
+    with runner:
+        mod = runner.load_hsaco_bytes(blob)
+        fn = runner.get_function(mod, "ptx_v014_geom_ops")
+        din = runner.upload(pairs)
+        dout = runner.alloc_bytes(n * 4)
+        runner.launch(fn, (1, 1, 1), (64, 1, 1), [din, dout, ctypes.c_uint32(n)])
+        got = runner.download(dout, (n,), np.float32)
+        assert np.all(np.isfinite(got))
+        assert got[0] == 0.0 and got[1] == 0.0
+        assert float(np.max(np.abs(got - ref))) < 1e-5
+
+
+def test_v014_setp_u64_64bit_immediates_and_regs_live_rx6800s(tmp_path: Path) -> None:
+    """Verify exact 64-bit setp.{eq,ne}.u64 for 0, 0x100000000 (hi-word non-zero), small imm, and reg pairs."""
+    ptx_bad = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry bad_u64_lt(.param .u64 p_a) {
+        .reg .pred %p<1>; .reg .u64 %rd<1>;
+        ld.param.u64 %rd0, [p_a];
+        setp.lt.u64 %p0, %rd0, 8;
+        ret;
+    }
+    """
+    with pytest.raises(NotImplementedError):
+        compile_ptx_to_rdna2_specs(ptx_bad, block_size=32)
+
+    ptx = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_u64_cmp(
+        .param .u64 p_a,
+        .param .u64 p_b,
+        .param .u64 p_out
+    ) {
+        .reg .pred %p<4>;
+        .reg .u32 %r<8>;
+        .reg .u64 %rd<8>;
+        ld.param.u64 %rd0, [p_a];
+        ld.param.u64 %rd1, [p_b];
+        ld.param.u64 %rd2, [p_out];
+        mov.u32 %r0, %tid.x;
+        // Build 64-bit value: rd3 = tid * 0x100000000 (for tid=0..3) or small offsets
+        // Use p_a + tid*8 -> load low & high 32-bit words via two loads? Or simpler:
+        // test rd4 = p_a + tid*8, compare against p_b, 0, and 0x100000000!
+        // Compute rd3 = (tid == 1 ? 0x100000000 : (tid == 0 ? 0 : tid))
+        setp.eq.u32 %p0, %r0, 1;
+        cvt.u64.u32 %rd3, %r0;
+        @%p0 add.u64 %rd3, %rd3, 0xFFFFFFFF;  // tid=1 -> 1 + 0xFFFFFFFF = 0x100000000!
+        setp.eq.u64 %p1, %rd3, 0;
+        setp.eq.u64 %p2, %rd3, 0x100000000;
+        setp.ne.u64 %p3, %rd3, %rd0;
+        selp.u32 %r1, 1, 0, %p1;
+        selp.u32 %r2, 2, 0, %p2;
+        selp.u32 %r3, 4, 0, %p3;
+        or.b32 %r1, %r1, %r2;
+        or.b32 %r1, %r1, %r3;
+        mul.wide.u32 %rd4, %r0, 4;
+        add.u64 %rd5, %rd2, %rd4;
+        st.global.u32 [%rd5], %r1;
+        ret;
+    }
+    """
+    blob = translate_ptx_to_rdna2_hsaco(ptx, arch="gfx1032", block_size=32)
+    _audit_blob_zero_spill(tmp_path, "v014_u64_cmp.hsaco", blob)
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    with runner:
+        mod = runner.load_hsaco_bytes(blob)
+        fn = runner.get_function(mod, "ptx_u64_cmp")
+        dout = runner.alloc_bytes(32 * 4)
+        # Pass p_a = 2 (matches tid==2), p_b = 0
+        runner.launch(fn, (1, 1, 1), (32, 1, 1), [ctypes.c_uint64(2), ctypes.c_uint64(0), dout])
+        got = runner.download(dout, (32,), np.uint32)
+        # tid=0: rd3=0 -> eq0(1), ne2(4) => 5
+        # tid=1: rd3=0x100000000 -> NOT eq0, eq 0x100000000(2), ne2(4) => 6
+        # tid=2: rd3=2 -> NOT eq0, NOT eq 0x100000000, NOT ne2 => 0
+        # tid=3: rd3=3 -> ne2(4) => 4
+        assert int(got[0]) == 5
+        assert int(got[1]) == 6
+        assert int(got[2]) == 0
+        assert int(got[3]) == 4
+
+
+

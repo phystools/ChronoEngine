@@ -151,64 +151,61 @@ def parse_ptx_entries(ptx_source: str) -> list[PtxEntryIR]:
         ir = PtxEntryIR(name=kname, params=params, kernarg_size=kernarg_size)
 
         for raw_line in body.splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if ":" in line and not line.startswith("."):
-                lbl_part, rest = line.split(":", 1)
-                lbl_name = lbl_part.strip()
-                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", lbl_name):
-                    ir.insns.append(PtxInsn(opcode="LABEL", operands=[], label=lbl_name))
-                    line = rest.strip()
+            for stmt in raw_line.split(";"):
+                line = stmt.strip()
+                if not line:
+                    continue
+                if ":" in line and not line.startswith("."):
+                    lbl_part, rest = line.split(":", 1)
+                    lbl_name = lbl_part.strip()
+                    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", lbl_name):
+                        ir.insns.append(PtxInsn(opcode="LABEL", operands=[], label=lbl_name))
+                        line = rest.strip()
+                        if not line:
+                            continue
+
+                rm = _REG_RE.match(line)
+                if rm:
+                    ir.reg_decls[rm.group(2)] = (rm.group(1).lower(), int(rm.group(3)))
+                    continue
+
+                sm = _SHARED_RE.match(line)
+                if sm:
+                    align = max(4, int(sm.group(1))) if sm.group(1) else 4
+                    ty = sm.group(2).lower()
+                    sym = sm.group(3)
+                    cnt = int(sm.group(4)) if sm.group(4) else 1
+                    elem_sz = 1 if ty in (".b8", ".u8", ".s8") else (
+                        2 if ty in (".b16", ".u16", ".s16", ".f16") else (
+                            8 if ty in (".b64", ".u64", ".s64", ".f64") else 4
+                        )
+                    )
+                    off = (ir.shared_bytes + align - 1) & ~(align - 1)
+                    ir.shared_syms[sym] = off
+                    ir.shared_bytes = off + cnt * elem_sz
+                    continue
+
+                if line.startswith("."):
+                    continue
+
+                pred: str | None = None
+                pred_neg = False
+                if line.startswith("@"):
+                    toks = line.split(None, 1)
+                    p_tok = toks[0][1:]
+                    if p_tok.startswith("!"):
+                        pred_neg = True
+                        pred = p_tok[1:]
+                    else:
+                        pred = p_tok
+                    line = toks[1].strip() if len(toks) > 1 else ""
                     if not line:
                         continue
 
-            line = line.rstrip(";").strip()
-            if not line:
-                continue
-
-            rm = _REG_RE.match(line)
-            if rm:
-                ir.reg_decls[rm.group(2)] = (rm.group(1).lower(), int(rm.group(3)))
-                continue
-
-            sm = _SHARED_RE.match(line)
-            if sm:
-                align = max(4, int(sm.group(1))) if sm.group(1) else 4
-                ty = sm.group(2).lower()
-                sym = sm.group(3)
-                cnt = int(sm.group(4)) if sm.group(4) else 1
-                elem_sz = 1 if ty in (".b8", ".u8", ".s8") else (
-                    2 if ty in (".b16", ".u16", ".s16", ".f16") else (
-                        8 if ty in (".b64", ".u64", ".s64", ".f64") else 4
-                    )
-                )
-                off = (ir.shared_bytes + align - 1) & ~(align - 1)
-                ir.shared_syms[sym] = off
-                ir.shared_bytes = off + cnt * elem_sz
-                continue
-
-            if line.startswith("."):
-                continue
-
-            pred: str | None = None
-            pred_neg = False
-            if line.startswith("@"):
-                toks = line.split(None, 1)
-                p_tok = toks[0][1:]
-                if p_tok.startswith("!"):
-                    pred_neg = True
-                    pred = p_tok[1:]
-                else:
-                    pred = p_tok
-                line = toks[1].strip() if len(toks) > 1 else ""
-                if not line:
-                    continue
-
-            parts = line.split(None, 1)
-            opcode = parts[0].lower()
-            ops = _split_operands(parts[1]) if len(parts) > 1 else []
-            ir.insns.append(PtxInsn(opcode=opcode, operands=ops, pred=pred, pred_neg=pred_neg))
+                parts = line.split(None, 1)
+                opcode = parts[0].lower()
+                ops = _split_operands(parts[1]) if len(parts) > 1 else []
+                ir.insns.append(PtxInsn(opcode=opcode, operands=ops, pred=pred, pred_neg=pred_neg))
 
         entries.append(ir)
 
@@ -730,6 +727,21 @@ class _PtxToRdna2Lowerer:
             sidx, _ = self._reg_s_alias[s]
             self.asm.v_mov_b32(tmp_pair, s_reg(sidx))
             self.asm.v_mov_b32(tmp_pair + 1, s_reg(sidx + 1))
+            return tmp_pair
+        if s.startswith(("0x", "0X")) or re.fullmatch(r"-?\d+", s):
+            val64 = int(s, 0) & 0xFFFFFFFFFFFFFFFF
+            lo = val64 & 0xFFFFFFFF
+            hi = (val64 >> 32) & 0xFFFFFFFF
+            ic_lo = _try_inline_const("i32", lo)
+            ic_hi = _try_inline_const("i32", hi)
+            if ic_lo is not None:
+                self.asm.v_mov_b32(tmp_pair, ic_lo)
+            else:
+                self.asm.v_mov_b32(tmp_pair, SRC_LITERAL, literal=lo)
+            if ic_hi is not None:
+                self.asm.v_mov_b32(tmp_pair + 1, ic_hi)
+            else:
+                self.asm.v_mov_b32(tmp_pair + 1, SRC_LITERAL, literal=hi)
             return tmp_pair
         raise ValueError(f"Unsupported 64-bit PTX operand: {tok!r}")
 
@@ -1446,11 +1458,24 @@ class _PtxToRdna2Lowerer:
                 self.asm.v_min_f32(dst_v, s0, v1, literal=lit0)
             return
 
-        # Unary FP32 ops (incl. sin.approx.f32 / cos.approx.f32 via unit-turns scale 1/(2*pi) = 0x3E22F983)
+        # Floating-point division: div.{approx,rn}[.ftz].f32 dst, a, b -> a * rcp(b)
+        if op in ("div.approx.f32", "div.approx.ftz.f32", "div.rn.f32", "div.rn.ftz.f32"):
+            dst_v = self._get_v32(ops[0])
+            va = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
+            vb = self._materialize_src32_to_vgpr(ops[2], self._tmp_v1)
+            self.asm.v_rcp_f32(self._tmp_v1, v_reg(vb))
+            self.asm.v_mul_f32(dst_v, v_reg(va), self._tmp_v1)
+            return
+
+        # Unary FP32 ops (incl. sin/cos via 1/(2*pi), abs.f32 via sign-bit mask, sqrt via v_sqrt_f32)
         if op in (
             "rcp.approx.f32",
             "rcp.rn.f32",
             "rsqrt.approx.f32",
+            "sqrt.approx.f32",
+            "sqrt.approx.ftz.f32",
+            "sqrt.rn.f32",
+            "sqrt.rn.ftz.f32",
             "ex2.approx.f32",
             "lg2.approx.f32",
             "sin.approx.f32",
@@ -1458,6 +1483,8 @@ class _PtxToRdna2Lowerer:
             "cos.approx.f32",
             "cos.approx.ftz.f32",
             "neg.f32",
+            "abs.f32",
+            "abs.ftz.f32",
         ):
             dst_v = self._get_v32(ops[0])
             v_src = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
@@ -1465,6 +1492,8 @@ class _PtxToRdna2Lowerer:
                 self.asm.v_rcp_f32(dst_v, v_reg(v_src))
             elif op.startswith("rsqrt."):
                 self.asm.v_rsq_f32(dst_v, v_reg(v_src))
+            elif op.startswith("sqrt."):
+                self.asm.v_sqrt_f32(dst_v, v_reg(v_src))
             elif op.startswith("ex2."):
                 self.asm.v_exp_f32(dst_v, v_reg(v_src))
             elif op.startswith("lg2."):
@@ -1477,6 +1506,8 @@ class _PtxToRdna2Lowerer:
                 self.asm.v_cos_f32(dst_v, v_reg(self._tmp_v1))
             elif op == "neg.f32":
                 self.asm.v_xor_b32(dst_v, SRC_LITERAL, v_src, literal=0x80000000)
+            elif op.startswith("abs."):
+                self.asm.v_and_b32(dst_v, SRC_LITERAL, v_src, literal=0x7FFFFFFF)
             return
 
         # Integer / Bitwise 32-bit ops (incl. signed arithmetic shift right `shr.s32`)
@@ -1517,18 +1548,29 @@ class _PtxToRdna2Lowerer:
             cmp_op, cmp_ty = parts[1], parts[-1]
             ps = self._get_pred(ops[0])
             if cmp_ty in ("u64", "s64", "b64"):
-                # 64-bit equality/inequality against 0 (null pointer guard!)
-                vp = self._materialize_u64_to_vpair(ops[1], self._tmp_pair0)
-                imm_b = _parse_ptx_imm(ops[2])
-                if imm_b is not None and imm_b[1] == 0:
-                    self.asm.v_or_b32(self._tmp_v0, v_reg(vp), vp + 1)
+                if cmp_op not in ("eq", "ne"):
+                    raise NotImplementedError(f"Unsupported 64-bit setp: {op}")
+                va = self._materialize_u64_to_vpair(ops[1], self._tmp_pair0)
+                s_b = ops[2].strip()
+                if (s_b.startswith(("0x", "0X")) or re.fullmatch(r"-?\d+", s_b)) and (int(s_b, 0) & 0xFFFFFFFFFFFFFFFF) == 0:
+                    # Fast 2-instruction null-pointer / zero check
+                    self.asm.v_or_b32(self._tmp_v0, v_reg(va), va + 1)
                     if cmp_op == "eq":
                         self.asm.v_cmp_eq_u32_e64(s_reg(ps), v_reg(self._tmp_v0), imm_int(0))
-                    elif cmp_op == "ne":
-                        self.asm.v_cmp_ne_u32_e64(s_reg(ps), v_reg(self._tmp_v0), imm_int(0))
                     else:
-                        raise NotImplementedError(f"Unsupported 64-bit setp: {op}")
-                    return
+                        self.asm.v_cmp_ne_u32_e64(s_reg(ps), v_reg(self._tmp_v0), imm_int(0))
+                else:
+                    vb = self._materialize_u64_to_vpair(ops[2], self._tmp_pair1)
+                    tmp_s, _ = self._get_pred_tmps()
+                    if cmp_op == "eq":
+                        self.asm.v_cmp_eq_u32_e64(s_reg(ps), v_reg(va), v_reg(vb))
+                        self.asm.v_cmp_eq_u32_e64(s_reg(tmp_s), v_reg(va + 1), v_reg(vb + 1))
+                        self.asm.s_and_b32(s_reg(ps), s_reg(ps), s_reg(tmp_s))
+                    else:
+                        self.asm.v_cmp_ne_u32_e64(s_reg(ps), v_reg(va), v_reg(vb))
+                        self.asm.v_cmp_ne_u32_e64(s_reg(tmp_s), v_reg(va + 1), v_reg(vb + 1))
+                        self.asm.s_or_b32(s_reg(ps), s_reg(ps), s_reg(tmp_s))
+                return
             va = self._materialize_src32_to_vgpr(ops[1], self._tmp_v0)
             vb = self._materialize_src32_to_vgpr(ops[2], self._tmp_v1)
             if cmp_ty == "f32":

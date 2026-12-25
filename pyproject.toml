@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "phystools-chrono-engine"
-version = "0.1.3"
+version = "0.1.4"
 description = "ChronoEngine — Bare-Metal Multi-Vendor Zero-Copy GPU Compute Core, Single-Pass ML/AI Kernels, ChronoVM Persistent Mega-Kernel, Chrono-ASM Pure-ISA Emitters & Lightweight Drop-In Runtime (CUDA, ROCm, Metal, Vulkan)"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

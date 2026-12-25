@@ -1374,6 +1374,82 @@ class ChronoMLOps:
             return out_h, self.download_pinned(shf, slot=1)
         return out_h
 
+    def eval_linear_scan_sequence(
+        self,
+        a: Any,
+        b: Any,
+        h_init: Any = None,
+        *,
+        chunk_size: int | None = None,
+        return_final: bool = False,
+        channel_first: bool = False,
+        multi_cta: bool | None = None,
+        sync: bool = True,
+    ) -> Any:
+        """Full-sequence parallel evaluation of a streaming linear recurrence `h[t] = a[t] * h[t-1] + b[t]`.
+
+        Returns the entire `[B, T, D]` (default `channel_first=False`) or `[B, D, T]`
+        (`channel_first=True`) sequence in a single `O(log T)` parallel scan (or chunked
+        with exact state carry-over when `chunk_size` is specified), matching frame-by-frame
+        streaming evaluation to float32 precision while avoiding Python per-step overhead.
+        """
+        if chunk_size is None:
+            return self.linear_scan_stateful(
+                a,
+                b,
+                h_init=h_init,
+                return_final=return_final,
+                channel_first=channel_first,
+                multi_cta=multi_cta,
+                sync=sync,
+            )
+
+        cs = int(chunk_size)
+        if cs <= 0:
+            raise ValueError(f"chunk_size must be positive, got {cs}")
+
+        is_torch = _is_torch_gpu_tensor(a) and _is_torch_gpu_tensor(b)
+        time_axis = 2 if channel_first else 1
+        T = int(a.shape[time_axis])
+        if cs >= T:
+            return self.linear_scan_stateful(
+                a,
+                b,
+                h_init=h_init,
+                return_final=return_final,
+                channel_first=channel_first,
+                multi_cta=multi_cta,
+                sync=sync,
+            )
+
+        chunks: list[Any] = []
+        h_cur = h_init
+        for t0 in range(0, T, cs):
+            t1 = min(T, t0 + cs)
+            if channel_first:
+                a_c = a[:, :, t0:t1]
+                b_c = b[:, :, t0:t1]
+            else:
+                a_c = a[:, t0:t1, :]
+                b_c = b[:, t0:t1, :]
+            y_c, h_cur = self.linear_scan_stateful(
+                a_c,
+                b_c,
+                h_init=h_cur,
+                return_final=True,
+                channel_first=channel_first,
+                multi_cta=multi_cta,
+                sync=(sync and t1 >= T),
+            )
+            chunks.append(y_c)
+
+        if is_torch:
+            import torch
+            out = torch.cat(chunks, dim=time_axis)
+        else:
+            out = np.concatenate(chunks, axis=time_axis)
+        return (out, h_cur) if return_final else out
+
     # --- 20..22. Native O(log N) Blelloch Exclusive Prefix Scan & O(N + K) Counting-Radix Bucketing ---
 
     def prefix_scan_u32(
@@ -1695,6 +1771,20 @@ def ref_linear_scan_stateful(
     if return_final:
         return out, h.astype(np.float32)
     return out
+
+
+def ref_eval_linear_scan_sequence(
+    a: np.ndarray,
+    b: np.ndarray,
+    h_init: np.ndarray | None = None,
+    *,
+    return_final: bool = False,
+    channel_first: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Exact sequential CPU reference for full-sequence `[B, T, D]` (or `[B, D, T]`) scan eval."""
+    return ref_linear_scan_stateful(
+        a, b, h_init=h_init, return_final=return_final, channel_first=channel_first
+    )
 
 
 def ref_prefix_scan_u32(

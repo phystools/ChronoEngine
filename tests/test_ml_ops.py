@@ -28,6 +28,7 @@ from chrono_engine.ml_ops import (
     ref_linear_scan,
     ref_linear_scan_bwd,
     ref_linear_scan_stateful,
+    ref_eval_linear_scan_sequence,
     ref_prefix_scan_u32,
     ref_radix_bucket,
     ref_residual_layernorm,
@@ -365,8 +366,8 @@ def test_linear_scan_multi_chunk_exact_parity_and_scaling() -> None:
 
 
 def test_v013_cpu_refs_and_exports() -> None:
-    """CPU-only verification of v0.1.3 exports & pure-NumPy references."""
-    assert chrono.__version__ == "0.1.3"
+    """CPU-only verification of v0.1.4 exports & pure-NumPy references."""
+    assert chrono.__version__ == "0.1.4"
     assert hasattr(chrono, "WddmVramBudgetReport")
     assert callable(chrono.check_wddm_vram_budget)
     assert callable(chrono.safe_cuda_available)
@@ -620,5 +621,40 @@ def test_wave32_gemv_gpu() -> None:
             yg = ops.wave32_gemv(x, w, bias, act=act)
             yr = ref_wave32_gemv(x, w, bias, act=act)
             assert float(np.max(np.abs(yg - yr))) < 2e-4, f"wave32_gemv act={act} mismatch"
+    finally:
+        ops.close()
+
+
+def test_eval_linear_scan_sequence_gpu() -> None:
+    """Verify full-sequence linear recurrence evaluator parity (full + chunked vs streaming)."""
+    rng = np.random.default_rng(2026)
+    B, T, D = 3, 64, 16
+    a = rng.uniform(0.7, 0.98, size=(B, T, D)).astype(np.float32)
+    b = rng.normal(0.0, 0.5, size=(B, T, D)).astype(np.float32)
+    h0 = rng.normal(0.0, 0.3, size=(B, D)).astype(np.float32)
+
+    h = h0.copy()
+    stream_out = np.empty((B, T, D), dtype=np.float32)
+    for t in range(T):
+        h = a[:, t, :] * h + b[:, t, :]
+        stream_out[:, t, :] = h
+
+    ref_seq, ref_hf = ref_eval_linear_scan_sequence(a, b, h_init=h0, return_final=True, channel_first=False)
+    np.testing.assert_allclose(ref_seq, stream_out, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(ref_hf, h, atol=1e-6, rtol=1e-6)
+
+    try:
+        ops = ChronoMLOps(backend="auto", arena_mb=16.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Chrono GPU backend unavailable: {exc}")
+    try:
+        gpu_full, gpu_hf = ops.eval_linear_scan_sequence(a, b, h_init=h0, return_final=True, channel_first=False)
+        gpu_chunk, gpu_hfc = ops.eval_linear_scan_sequence(
+            a, b, h_init=h0, chunk_size=17, return_final=True, channel_first=False
+        )
+        np.testing.assert_allclose(gpu_full, stream_out, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(gpu_hf, h, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(gpu_chunk, stream_out, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(gpu_hfc, h, atol=1e-4, rtol=1e-4)
     finally:
         ops.close()

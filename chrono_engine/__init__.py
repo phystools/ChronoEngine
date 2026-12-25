@@ -66,6 +66,7 @@ from .ml_ops import (
     ref_linear_scan,
     ref_linear_scan_bwd,
     ref_linear_scan_stateful,
+    ref_eval_linear_scan_sequence,
     ref_prefix_scan_u32,
     ref_radix_bucket,
     ref_residual_layernorm,
@@ -99,7 +100,7 @@ from .vm import (
     run_vm_program_ref,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = [
     "__version__",
@@ -149,6 +150,7 @@ __all__ = [
     "ref_dwconv1d_ln",
     "ref_hcd_full_pass",
     "ref_kron_fwht64",
+    "ref_eval_linear_scan_sequence",
     "ref_linear_scan",
     "ref_linear_scan_bwd",
     "ref_linear_scan_stateful",
